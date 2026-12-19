@@ -1564,31 +1564,46 @@ namespace
 		}
 	}
 
-	// First-person Halo-style shield full-recharge visor sweep + blue flash (camera-locked, ZBufferTest OFF)
+	// First-person Halo-style shield full-recharge visor sweep + corner/edge vignette
+	// Attached directly into PowerArmorGeometry's 1st-person PA HUD 3D scene (next to PADashPipboyScreen / PADashDials01)
 	struct FPRechargeSweep
 	{
 		RE::ObjectRefHandle ref;
+		RE::NiPointer<RE::NiAVObject> attached3D;
 		float bornAt{ 0.0f };
 		float expireAt{ 0.0f };
 		bool  seen3D{ false };
+		bool  inHUD{ false };
 		float uvSeed{ 0.0f };
 	};
 	FPRechargeSweep g_fpSweep;
 
-	void StartFPRechargeSweep(RE::Actor* a_player, float t)
+	void StopFPRechargeSweep()
 	{
-		if (!fx.fpRechargeSweep || !a_player) return;
+		if (g_fpSweep.attached3D) {
+			g_fpSweep.attached3D->flags.flags |= 1ull;
+			if (auto* parent = g_fpSweep.attached3D->parent) {
+				parent->DetachChild(g_fpSweep.attached3D.get());
+			}
+			g_fpSweep.attached3D.reset();
+		}
 		if (auto old = g_fpSweep.ref.get()) {
 			if (auto* r3d = old->Get3D()) r3d->flags.flags |= 1ull;
 			old->Disable();
 			old->SetDelete(true);
 		}
 		g_fpSweep = {};
+	}
+
+	void StartFPRechargeSweep(RE::Actor* a_player, float t)
+	{
+		if (!fx.fpRechargeSweep || !a_player) return;
+		StopFPRechargeSweep();
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		if (!cam || !cam->QCameraEquals(RE::CameraState::kFirstPerson) || !cam->cameraRoot) return;
 		const auto pos = cam->cameraRoot->world.translate;
 		if (auto* ref = PlaceAtPos(a_player, fx.fpRechargeSweep, pos)) {
-			g_fpSweep = { ref->GetHandle(), t, t + 1.0f, false, RandF(0.0f, 1.0f) };
+			g_fpSweep = { ref->GetHandle(), {}, t, t + 1.80f, false, false, RandF(0.0f, 1.0f) };
 			REX::INFO("FP recharge sweep triggered (ref={:08X})", ref->GetFormID());
 		}
 	}
@@ -1596,27 +1611,49 @@ namespace
 	void FPRechargeSweepTick(float t)
 	{
 		auto ref = g_fpSweep.ref.get();
-		if (!ref) {
+		if (!ref && !g_fpSweep.attached3D) {
 			g_fpSweep = {};
 			return;
 		}
 		if (t >= g_fpSweep.expireAt) {
-			if (auto* r3d = ref->Get3D()) r3d->flags.flags |= 1ull;
-			ref->Disable();
-			ref->SetDelete(true);
-			g_fpSweep = {};
+			StopFPRechargeSweep();
 			return;
 		}
-		auto* r3d = ref->Get3D();
+		RE::NiAVObject* r3d = g_fpSweep.attached3D ? g_fpSweep.attached3D.get() : (ref ? ref->Get3D() : nullptr);
 		if (!r3d) return;
+
+		static const RE::BSFixedString kSweepNode{ "HotBustFlat" };
+		static const RE::BSFixedString kSweepGeo{ "HotBustFlat:0" };
+		static const RE::BSFixedString kGlowGeo{ "SweepGlow:0" };
+		static const RE::BSFixedString kFlashNode{ "HotBustFlat001" };
+		static const RE::BSFixedString kFlashGeo{ "HotBustFlat001:0" };
+
 		if (!g_fpSweep.seen3D) {
 			g_fpSweep.seen3D = true;
 			g_fpSweep.bornAt = t;
-			g_fpSweep.expireAt = t + 0.75f;
+			g_fpSweep.expireAt = t + 1.50f;
+			// Reparent straight into PowerArmorGeometry's 1st-person UI 3D scene (flush with PADashPipboyScreen / PADashDials01)
+			if (auto* paGeom = RE::PowerArmorGeometry::GetSingleton()) {
+				RE::NiNode* paParent = (paGeom->paDashDials && paGeom->paDashDials->parent)
+					? paGeom->paDashDials->parent
+					: (paGeom->pipboyPAGlass ? paGeom->pipboyPAGlass->parent : nullptr);
+				if (paParent) {
+					g_fpSweep.attached3D.reset(r3d);
+					if (r3d->parent) r3d->parent->DetachChild(r3d);
+					r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
+					r3d->local.rotate.MakeIdentity();
+					r3d->SetLocalScale(1.0f);
+					paParent->AttachChild(r3d, true);
+					g_fpSweep.inHUD = true;
+				}
+			}
+			REX::INFO("FP sweep 3D ready: inHUD={} sn={} sg={} glow={} fg={}",
+				g_fpSweep.inHUD,
+				r3d->GetObjectByName(kSweepNode) != nullptr, r3d->GetObjectByName(kSweepGeo) != nullptr,
+				r3d->GetObjectByName(kGlowGeo) != nullptr, r3d->GetObjectByName(kFlashGeo) != nullptr);
 		}
 		auto* cam = RE::PlayerCamera::GetSingleton();
-		auto* player = RE::PlayerCharacter::GetSingleton();
-		if (!cam || !player || !cam->QCameraEquals(RE::CameraState::kFirstPerson) || !cam->cameraRoot) {
+		if (!cam || !cam->QCameraEquals(RE::CameraState::kFirstPerson)) {
 			r3d->flags.flags |= 1ull;  // hide immediately if player toggles to 3rd person
 			return;
 		}
@@ -1626,101 +1663,46 @@ namespace
 		const float life = std::max(0.05f, g_fpSweep.expireAt - g_fpSweep.bornAt);
 		const float u = std::clamp(age / life, 0.0f, 1.0f);
 
-		// Build exact camera basis directly from player pitch/yaw (FO4 SSE NiMatrix3 stores local +X/+Y/+Z in rows 0, 1, 2)
-		const float pitch = player->data.angle.x;
-		const float yaw = player->data.angle.z;
-		const float cp = std::cos(pitch), sp = std::sin(pitch);
-		const float cy = std::cos(yaw), sy = std::sin(yaw);
-		const RE::NiPoint3 fwd(sy * cp, cy * cp, -sp);
-		const RE::NiPoint3 right(cy, -sy, 0.0f);
-		const RE::NiPoint3 up(
-			right.y * fwd.z - right.z * fwd.y,
-			right.z * fwd.x - right.x * fwd.z,
-			right.x * fwd.y - right.y * fwd.x);
-		const RE::NiMatrix3 rot(
-			right.x, right.y, right.z, 0.0f,
-			fwd.x,   fwd.y,   fwd.z,   0.0f,
-			up.x,    up.y,    up.z,    0.0f);
-		const auto camPos = cam->cameraRoot->world.translate;
-		const RE::NiPoint3 rootPos(
-			camPos.x + fwd.x * 35.0f,
-			camPos.y + fwd.y * 35.0f,
-			camPos.z + fwd.z * 35.0f);
-		ref->data.location.x = rootPos.x;
-		ref->data.location.y = rootPos.y;
-		ref->data.location.z = rootPos.z;
-		ref->data.angle.x = pitch;
-		ref->data.angle.y = 0.0f;
-		ref->data.angle.z = yaw;
-		r3d->local.rotate = rot;
-		r3d->world.rotate = rot;
-		r3d->SetLocalScale(1.0f);
-		r3d->SetWorldScale(1.0f);
-		r3d->SetLocalTranslate(rootPos);
-		r3d->SetWorldTranslate(rootPos);
-		r3d->worldBound.center = rootPos;
-		r3d->worldBound.fRadius = 250.0f;
-
-		// 1) Sweep the curved chevron lightning band from bottom (-24) to top (+28) with horizontal UV scroll (along V of 256x2048 beam)
-		static const RE::BSFixedString kSweepNode{ "HotBustFlat" };
-		static const RE::BSFixedString kSweepGeo{ "HotBustFlat:0" };
-		static const RE::BSFixedString kFlashNode{ "HotBustFlat001" };
-		static const RE::BSFixedString kFlashGeo{ "HotBustFlat001:0" };
 		const float ease = 1.0f - (1.0f - u) * (1.0f - u);
-		const float sweepZ = -24.0f + 52.0f * ease;
-		const RE::NiPoint3 sweepWorld(
-			rootPos.x + up.x * sweepZ,
-			rootPos.y + up.y * sweepZ,
-			rootPos.z + up.z * sweepZ);
+		const float sweepZ = -105.0f + 265.0f * ease;  // full off-screen bottom -> top across PADashDials01 visor Z=[-75..+115]
+		const float env = std::min(1.0f, u * 18.0f) * std::min(1.0f, (1.0f - u) * 18.0f);
+
+		// Uneven erratic electric crackle V-scroll (breaks up any repeating scroll pattern)
+		const int step = static_cast<int>(age * 18.0f);
+		const float h = std::sin(static_cast<float>(step) * 12.9898f + g_fpSweep.uvSeed * 78.233f) * 43758.5453f;
+		const float jitter = (h - std::floor(h)) * 0.85f;
+		const float vScroll = g_fpSweep.uvSeed + age * 8.2f + jitter + std::sin(age * 27.0f) * 0.35f;
+
 		if (auto* sn = r3d->GetObjectByName(kSweepNode)) {
 			sn->SetLocalTranslate(RE::NiPoint3(0.0f, 0.0f, sweepZ));
-			sn->SetWorldTranslate(sweepWorld);
-			sn->world.rotate = rot;
-			sn->worldBound.center = sweepWorld;
-			sn->worldBound.fRadius = 250.0f;
 		}
 		if (auto* obj = r3d->GetObjectByName(kSweepGeo)) {
-			obj->SetWorldTranslate(sweepWorld);
-			obj->world.rotate = rot;
-			obj->SetWorldScale(1.0f);
-			obj->worldBound.center = sweepWorld;
-			obj->worldBound.fRadius = 250.0f;
 			if (auto* geom = obj->IsGeometry()) {
 				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-					const float env = std::min(1.0f, u * 5.0f) * std::min(1.0f, (1.0f - u) * 3.5f);
 					prop->alpha = env;
 					if (prop->material) {
 						prop->material->texCoordOffset[0].x = 0.0f;
-						prop->material->texCoordOffset[0].y = g_fpSweep.uvSeed + age * 2.2f;
+						prop->material->texCoordOffset[0].y = vScroll;
 					}
 				}
 			}
 		}
-		// 2) Full-screen subtle blue flash pulsing on full recharge completion and fading cleanly to 0
-		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
-			fn->SetWorldTranslate(rootPos);
-			fn->world.rotate = rot;
-			fn->worldBound.center = rootPos;
-			fn->worldBound.fRadius = 250.0f;
+		if (auto* obj = r3d->GetObjectByName(kGlowGeo)) {
+			if (auto* geom = obj->IsGeometry()) {
+				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+					prop->alpha = env;
+				}
+			}
 		}
 		if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
-			obj->SetWorldTranslate(rootPos);
-			obj->world.rotate = rot;
-			obj->SetWorldScale(1.0f);
-			obj->worldBound.center = rootPos;
-			obj->worldBound.fRadius = 250.0f;
 			if (auto* geom = obj->IsGeometry()) {
 				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 					prop->alpha = 0.55f * (1.0f - u) * (1.0f - u);
 				}
 			}
 		}
-		if (age < 0.03f) {
-			REX::INFO("FP sweep 3D active: pos=({:.1f},{:.1f},{:.1f}) yaw={:.2f} pitch={:.2f} sn={} sg={} fn={} fg={}",
-				rootPos.x, rootPos.y, rootPos.z, yaw, pitch,
-				r3d->GetObjectByName(kSweepNode) != nullptr, r3d->GetObjectByName(kSweepGeo) != nullptr,
-				r3d->GetObjectByName(kFlashNode) != nullptr, r3d->GetObjectByName(kFlashGeo) != nullptr);
-		}
+		RE::NiUpdateData ud{};
+		r3d->Update(ud);
 	}
 
 	void AnchoredBeamTick(float t)
@@ -2746,7 +2728,7 @@ namespace
 		g_pulses.clear();
 		g_anchoredBeams.clear();
 		g_groundSparks.clear();
-		g_fpSweep = {};
+		StopFPRechargeSweep();
 		g_enemyFlashes.clear();
 		g_tagged.clear();
 		g_blastTagged.clear();
