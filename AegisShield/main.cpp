@@ -912,8 +912,14 @@ namespace
 		REX::INFO("shield shader: hooked ShaderReferenceEffect::Update (slot {}) + DetachImpl (slot {})", kUpdateSlot, kDetachSlot);
 	}
 
+	void TriggerFPHitSurge(RE::Actor* a_player, float a_severity, float t);
+	void TriggerFPShieldBreak(RE::Actor* a_player, float t);
+
 	void ShowHitFlash(Wearer& w, RE::Actor* a, float t, float a_severity = 0.5f)
 	{
+		if (a == RE::PlayerCharacter::GetSingleton()) {
+			TriggerFPHitSurge(a, a_severity, t);
+		}
 		if (!fx.hit) return;
 		const float sev = std::clamp(a_severity, 0.0f, 1.0f);
 		const float alpha = cfg.hitFlashScale ? (cfg.hitFlashMinAlpha + (1.0f - cfg.hitFlashMinAlpha) * sev) : 1.0f;
@@ -1034,6 +1040,9 @@ namespace
 			TagBlast(a, t);
 		}
 		PlayOnce(fx.sdBreak, a);
+		if (a == RE::PlayerCharacter::GetSingleton()) {
+			TriggerFPShieldBreak(a, t);
+		}
 		w.lowLoop.Stop();
 		if (fx.sdDepleted && !w.depletedLoop.Active()) w.depletedLoop.Play(fx.sdDepleted, a);
 		if (fx.depleted && !HasSpell(a, fx.depleted)) AddSpell(a, fx.depleted);
@@ -1659,6 +1668,14 @@ namespace
 		float sweepDuration{ 1.50f };
 		bool  blinkActive{ false };
 		float blinkBornAt{ 0.0f };
+		bool  hitSurgeActive{ false };
+		float hitSurgeBornAt{ 0.0f };
+		float hitSurgePeak{ 0.0f };
+		bool  breakActive{ false };
+		float breakBornAt{ 0.0f };
+		float vigScrollU{ 0.0f };
+		float vigScrollV{ 0.0f };
+		float vigScrollV2{ 0.0f };
 		float uvSeed{ 0.0f };
 		float damageAlpha{ 0.0f };
 		float lastTick{ 0.0f };
@@ -1668,6 +1685,22 @@ namespace
 	void CancelFPRechargeSweep()
 	{
 		g_fpSweep.sweepActive = false;
+	}
+
+	void TriggerFPHitSurge(RE::Actor* a_player, float a_severity, float t)
+	{
+		if (!fx.fpRechargeSweep || !a_player) return;
+		const float sev = std::clamp(a_severity, 0.15f, 1.0f);
+		g_fpSweep.hitSurgeActive = true;
+		g_fpSweep.hitSurgeBornAt = t;
+		g_fpSweep.hitSurgePeak = std::max(g_fpSweep.hitSurgePeak, 0.45f + 0.55f * sev);
+	}
+
+	void TriggerFPShieldBreak(RE::Actor* a_player, float t)
+	{
+		if (!fx.fpRechargeSweep || !a_player) return;
+		g_fpSweep.breakActive = true;
+		g_fpSweep.breakBornAt = t;
 	}
 
 	void SetEffectAlpha(RE::BSShaderProperty* a_prop, float a_alpha, float a_baseScale = -1.0f)
@@ -1801,9 +1834,58 @@ namespace
 			}
 		}
 
+		// #3 Hit-impact visor surge (25ms punch-in, 135ms smooth-out, scaled by hit severity)
+		float hitAlpha = 0.0f;
+		if (g_fpSweep.hitSurgeActive) {
+			const float hAge = std::max(0.0f, t - g_fpSweep.hitSurgeBornAt);
+			constexpr float kHitIn = 0.025f;
+			constexpr float kHitOut = 0.135f;
+			if (hAge < kHitIn) {
+				const float k = hAge / kHitIn;
+				hitAlpha = g_fpSweep.hitSurgePeak * k * k * (3.0f - 2.0f * k);
+			} else if (hAge < kHitIn + kHitOut) {
+				const float k = 1.0f - (hAge - kHitIn) / kHitOut;
+				hitAlpha = g_fpSweep.hitSurgePeak * k * k;
+			} else {
+				g_fpSweep.hitSurgeActive = false;
+				g_fpSweep.hitSurgePeak = 0.0f;
+			}
+		}
+
+		// #4 Shield-break overload stutter (0.42s crackling electric collapse)
+		float breakAlpha = 0.0f;
+		if (g_fpSweep.breakActive) {
+			const float brAge = std::max(0.0f, t - g_fpSweep.breakBornAt);
+			constexpr float kBreakDur = 0.42f;
+			if (brAge < kBreakDur) {
+				const float decay = 1.0f - (brAge / kBreakDur);
+				const int fstep = static_cast<int>(brAge * 45.0f);
+				const float fh = std::sin(static_cast<float>(fstep) * 37.719f + 1.1f) * 43758.5453f;
+				const float strobe = ((fh - std::floor(fh)) > 0.35f) ? 1.0f : 0.18f;
+				breakAlpha = decay * strobe;
+			} else {
+				g_fpSweep.breakActive = false;
+			}
+		}
+
+		// Critical-shield warning heartbeat pulse (< 25% shield, ~2.5 Hz smooth throb on VigGlow + faster arcs)
+		float critGlowPulse = 1.0f;
+		float critArcBoost = 1.0f;
+		if (provisional > 0.0f && provisional < 25.0f && !wit->second.recharging) {
+			const float wave = 0.5f + 0.5f * std::sin(t * 15.70796f);  // ~2.5 Hz
+			critGlowPulse = 0.62f + 0.58f * wave;
+			critArcBoost = 1.45f;
+		}
+
+		// Clean upward electric flow across ShieldTesla_Hit.dds (accelerates under damage / critical / hit surge / break)
+		const float scrollMul = (1.0f + depletion * 0.6f + hitAlpha * 1.2f + breakAlpha * 2.0f) * critArcBoost;
+		g_fpSweep.vigScrollU = 0.0f;
+		g_fpSweep.vigScrollV = std::fmod(g_fpSweep.vigScrollV - 3.0f * scrollMul * dt, 100.0f);
+		g_fpSweep.vigScrollV2 = std::fmod(g_fpSweep.vigScrollV2 - 1.8f * scrollMul * dt, 100.0f);
+
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		const bool inFP = cam && cam->QCameraEquals(RE::CameraState::kFirstPerson);
-		const bool wantVisible = inFP && (g_fpSweep.sweepActive || g_fpSweep.blinkActive || g_fpSweep.damageAlpha > 0.002f);
+		const bool wantVisible = inFP && (g_fpSweep.sweepActive || g_fpSweep.blinkActive || g_fpSweep.hitSurgeActive || g_fpSweep.breakActive || g_fpSweep.damageAlpha > 0.002f);
 
 		if (wantVisible && !g_fpSweep.attached3D && !g_fpSweep.ref.get()) {
 			EnsureFPVisorSpawned(player);
@@ -1816,8 +1898,11 @@ namespace
 		static const RE::BSFixedString kSweepNode{ "HotBustFlat" };
 		static const RE::BSFixedString kSweepGeo{ "HotBustFlat:0" };
 		static const RE::BSFixedString kGlowGeo{ "SweepGlow:0" };
+		static const RE::BSFixedString kSweepWakeGeo{ "SweepWake:0" };
 		static const RE::BSFixedString kFlashNode{ "HotBustFlat001" };
 		static const RE::BSFixedString kFlashGeo{ "HotBustFlat001:0" };
+		static const RE::BSFixedString kVigGlowGeo{ "VigGlow:0" };
+		static const RE::BSFixedString kVigArc2Geo{ "VigArc2:0" };
 
 		if (!g_fpSweep.seen3D) {
 			g_fpSweep.seen3D = true;
@@ -1886,30 +1971,68 @@ namespace
 						}
 					}
 				}
+				if (auto* obj = r3d->GetObjectByName(kSweepWakeGeo)) {
+					obj->flags.flags &= ~1ull;
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, env, 0.95f);
+							if (prop->material) {
+								prop->material->texCoordOffset[0].x = 0.0f;
+								prop->material->texCoordOffset[0].y = vScroll;
+							}
+						}
+					}
+				}
 			} else {
 				sn->flags.flags |= 1ull;
 			}
 		}
 
-		// 2) Corner blue vignette: max(damage-driven blue, 100% completion blink)
-		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 1.0f);
+		// 2) Corner electric shield mesh (layered ShieldTesla_Hit.dds + VigGlow): damage + hit surge + break overload + 100% double-blink
+		const float vigA = std::clamp(std::max({ g_fpSweep.damageAlpha, blinkAlpha, hitAlpha, breakAlpha }), 0.0f, 1.0f);
+		const float vigScale = (g_fpSweep.breakActive || g_fpSweep.hitSurgeActive) ? 2.6f : 1.9f;
 		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
 			if (vigA <= 0.002f) {
 				fn->flags.flags |= 1ull;
 			} else {
 				fn->flags.flags &= ~1ull;
+				const float jitter = g_fpSweep.breakActive ? (std::sin(t * 95.0f) * 0.18f) : 0.0f;
 				if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
 					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, vigA, 2.5f);
+							SetEffectAlpha(prop, vigA, vigScale);
+							if (prop->material) {
+								prop->material->texCoordOffset[0].x = g_fpSweep.vigScrollU + jitter;
+								prop->material->texCoordOffset[0].y = g_fpSweep.vigScrollV - jitter;
+							}
 							static int s_lastVigBucket = -1;
 							const int vb = static_cast<int>(vigA * 5.0f);
 							if (vb != s_lastVigBucket) {
 								s_lastVigBucket = vb;
 								REX::INFO("FP visor vig: charge={:.0f}% vigA={:.2f} scale={:.2f} parentOK={}",
-									provisional, vigA, 2.5f * vigA, r3d->parent == paRoot);
+									provisional, vigA, vigScale * vigA, r3d->parent == paRoot);
 							}
+						}
+					}
+				}
+				if (auto* obj = r3d->GetObjectByName(kVigArc2Geo)) {
+					obj->flags.flags &= ~1ull;
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, vigA, vigScale * 0.50f);
+							if (prop->material) {
+								prop->material->texCoordOffset[0].x = -jitter;
+								prop->material->texCoordOffset[0].y = g_fpSweep.vigScrollV2 + jitter;
+							}
+						}
+					}
+				}
+				if (auto* obj = r3d->GetObjectByName(kVigGlowGeo)) {
+					obj->flags.flags &= ~1ull;
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, std::clamp(vigA * critGlowPulse, 0.0f, 1.0f), vigScale * 0.30f);
 						}
 					}
 				}
