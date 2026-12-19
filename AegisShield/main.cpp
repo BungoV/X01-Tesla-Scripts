@@ -1897,6 +1897,7 @@ namespace
 		static const RE::BSFixedString kSweepGeo{ "HotBustFlat:0" };
 		static const RE::BSFixedString kGlowGeo{ "SweepGlow:0" };
 		static const RE::BSFixedString kSweepWakeGeo{ "SweepWake:0" };
+		static const RE::BSFixedString kSweepPlasmaGeo{ "SweepPlasma:0" };
 		static const RE::BSFixedString kFlashNode{ "HotBustFlat001" };
 		static const RE::BSFixedString kFlashGeo{ "HotBustFlat001:0" };
 		static const RE::BSFixedString kVigGlowGeo{ "VigGlow:0" };
@@ -1975,6 +1976,18 @@ namespace
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 							SetEffectAlpha(prop, env, 0.50f * ignitionPop);
+							if (prop->material) {
+								prop->material->texCoordOffset[0].x = 0.0f;
+								prop->material->texCoordOffset[0].y = vScroll;
+							}
+						}
+					}
+				}
+				if (auto* obj = r3d->GetObjectByName(kSweepPlasmaGeo)) {
+					obj->flags.flags &= ~1ull;
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, env, 0.85f * ignitionPop);
 							if (prop->material) {
 								prop->material->texCoordOffset[0].x = 0.0f;
 								prop->material->texCoordOffset[0].y = vScroll;
