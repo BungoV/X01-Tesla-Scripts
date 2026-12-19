@@ -1146,7 +1146,7 @@ namespace
 		REX::INFO("{:08X}: Aegis shield off", a->GetFormID());
 	}
 
-	void SpawnGroundSpark(RE::Actor* a_owner, const RE::NiPoint3& a_pos, float t, RE::Actor* a_follow = nullptr);
+	void SpawnGroundSpark(RE::Actor* a_owner, const RE::NiPoint3& a_pos, float t, RE::Actor* a_follow = nullptr, const RE::NiPoint3* a_normal = nullptr);
 	void StartFPRechargeSweep(RE::Actor* a_player, float t);
 
 	// AEGISShieldScript.OnHit's work for the hits the hook recorded
@@ -1408,17 +1408,66 @@ namespace
 	};
 	std::vector<ImpactSpark> g_groundSparks;
 
-	void SpawnGroundSpark(RE::Actor* a_owner, const RE::NiPoint3& a_pos, float t, RE::Actor* a_follow)
+	// Havok physics raycast (same LOS engine path as vanilla projectiles) -> exact hit position & surface normal N
+	bool RaycastSurface(RE::Actor* a_actor, const RE::NiPoint3& a_start, const RE::NiPoint3& a_end,
+		RE::NiPoint3& a_outPos, RE::NiPoint3& a_outNormal)
+	{
+		if (!a_actor || !fx.ambientArcProjectile) return false;
+		RE::bhkPickData pick;
+		pick.SetStartEnd(a_start, a_end);
+		RE::CombatUtilities::CalculateProjectileLOS(a_actor, fx.ambientArcProjectile, pick);
+		if (!pick.HasHit()) return false;
+		const float frac = std::clamp(pick.GetHitFraction(), 0.0f, 1.0f);
+		a_outPos = RE::NiPoint3(
+			a_start.x + (a_end.x - a_start.x) * frac,
+			a_start.y + (a_end.y - a_start.y) * frac,
+			a_start.z + (a_end.z - a_start.z) * frac);
+		float nx = pick.result.normal.x;
+		float ny = pick.result.normal.y;
+		float nz = pick.result.normal.z;
+		const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+		if (nlen > 0.001f) {
+			nx /= nlen; ny /= nlen; nz /= nlen;
+		} else {
+			nx = 0.0f; ny = 0.0f; nz = 1.0f;
+		}
+		// Ensure normal faces back toward incoming bolt ray (prevents inverted normals on thin/double-sided walls)
+		const float ix = a_end.x - a_start.x, iy = a_end.y - a_start.y, iz = a_end.z - a_start.z;
+		if (ix * nx + iy * ny + iz * nz > 0.0f) {
+			nx = -nx; ny = -ny; nz = -nz;
+		}
+		a_outNormal = RE::NiPoint3(nx, ny, nz);
+		return true;
+	}
+
+	void SpawnGroundSpark(RE::Actor* a_owner, const RE::NiPoint3& a_pos, float t, RE::Actor* a_follow, const RE::NiPoint3* a_normal)
 	{
 		if (!fx.groundSparkExpl || !a_owner) return;
-		const RE::NiPoint3 spawnPos(a_pos.x, a_pos.y, a_pos.z + 8.0f);
+		const RE::NiPoint3 surfN = a_normal ? *a_normal : RE::NiPoint3(0.0f, 0.0f, 1.0f);
+		const RE::NiPoint3 spawnPos(
+			a_pos.x + surfN.x * 6.0f,
+			a_pos.y + surfN.y * 6.0f,
+			a_pos.z + surfN.z * 6.0f);
 		// Compute physical ricochet reflection direction for the merged 3D starburst sparks inside ShieldTesla_HitImpact.nif
 		const auto op = a_owner->GetPosition();
 		const float dx = a_pos.x - op.x;
 		const float dy = a_pos.y - op.y;
 		const float dz = a_pos.z - (op.z + 105.0f);
 		RE::NiPoint3 rdir(0.0f, 0.0f, 1.0f);
-		if (a_follow) {
+		if (a_normal) {
+			// True surface normal N (walls spray sideways, ceilings spray downward, floors/slopes spray upward)
+			const float ilen = std::sqrt(dx * dx + dy * dy + dz * dz);
+			if (ilen > 1.0f) {
+				const float ix = dx / ilen, iy = dy / ilen, iz = dz / ilen;
+				const float idotn = ix * surfN.x + iy * surfN.y + iz * surfN.z;
+				const float rx = ix - 2.0f * idotn * surfN.x;
+				const float ry = iy - 2.0f * idotn * surfN.y;
+				const float rz = iz - 2.0f * idotn * surfN.z;
+				rdir = RE::NiPoint3(surfN.x * 0.65f + rx * 0.35f, surfN.y * 0.65f + ry * 0.35f, surfN.z * 0.65f + rz * 0.35f);
+			} else {
+				rdir = surfN;
+			}
+		} else if (a_follow) {
 			const float flat = std::sqrt(dx * dx + dy * dy);
 			if (flat > 1.0f) rdir = RE::NiPoint3(-dx, -dy, flat * 0.45f);
 		} else {
@@ -1971,11 +2020,29 @@ namespace
 		for (int c = 0; c < channels; ++c) {
 			if (t < w.nextAmbientArc[c]) continue;
 			w.nextAmbientArc[c] = t + RandF(lo, hi);
-			const auto gp = RandomGroundPointAround(a);
+			auto gp = RandomGroundPointAround(a);
 			const int boneIdx = NearestShoulderBone(a, gp);
 			const auto origin = CloakBonePos(a, boneIdx);
-			DrawJaggedArc(a, origin, gp, 2, 40.0f, 0, a->GetPositionZ(), boneIdx, t, a, nullptr, cfg.boltScale * RandF(0.75f, 1.15f), fx.ambientArcProjectile);
-			SpawnGroundSpark(a, gp, t);
+			RE::NiPoint3 hitPos = gp;
+			RE::NiPoint3 hitNormal(0.0f, 0.0f, 1.0f);
+			bool hasSurface = false;
+			// ~30% probe walls/ceilings/pillars in 3D (falls back to floor raycast if outdoors open sky)
+			if (RandF(0.0f, 1.0f) < 0.30f) {
+				const float ang = RandF(0.0f, 6.2831853f);
+				const float r = std::max(140.0f, cfg.cloakRadius * 0.85f);
+				const RE::NiPoint3 probe(origin.x + std::sin(ang) * r, origin.y + std::cos(ang) * r, origin.z + RandF(-20.0f, 220.0f));
+				hasSurface = RaycastSurface(a, origin, probe, hitPos, hitNormal);
+			}
+			if (!hasSurface) {
+				// Cast past nominal floor level so slopes, stairs, props, and walls in the path are hit accurately
+				const RE::NiPoint3 floorProbe(
+					origin.x + (gp.x - origin.x) * 1.35f,
+					origin.y + (gp.y - origin.y) * 1.35f,
+					gp.z - 140.0f);
+				hasSurface = RaycastSurface(a, origin, floorProbe, hitPos, hitNormal);
+			}
+			DrawJaggedArc(a, origin, hitPos, 2, 40.0f, 0, a->GetPositionZ(), boneIdx, t, a, nullptr, cfg.boltScale * RandF(0.75f, 1.15f), fx.ambientArcProjectile);
+			SpawnGroundSpark(a, hitPos, t, nullptr, hasSurface ? &hitNormal : nullptr);
 			fired = true;
 		}
 		if (fired && t >= w.nextAmbientSound) {
