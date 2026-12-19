@@ -1825,11 +1825,9 @@ namespace
 				const float k = (lt < a_in) ? (lt / a_in) : (1.0f - (lt - a_in) / a_out);
 				return a_peak * k * k * (3.0f - 2.0f * k);
 			};
-			// Synced to shieldtesla_recharged_beep.wav (beep 1 peak ~0.060s, beep 2 peak ~0.245s)
-			const float b1 = pulse(bAge, 0.035f, 0.025f, 0.110f, 0.55f);
-			const float b2 = pulse(bAge, 0.220f, 0.025f, 0.220f, 0.65f);
-			blinkAlpha = std::max(b1, b2);
-			if (bAge >= 0.47f) {
+			// Single crisp completion flash at 100% shield recharge
+			blinkAlpha = pulse(bAge, 0.020f, 0.045f, 0.240f, 0.65f);
+			if (bAge >= 0.31f) {
 				g_fpSweep.blinkActive = false;
 			}
 		}
@@ -1940,10 +1938,11 @@ namespace
 				const float sweepZ = -105.0f + 265.0f * ease;  // full off-screen bottom -> top across PADashDials01 visor
 				sn->SetLocalTranslate(RE::NiPoint3(0.0f, 0.0f, sweepZ));
 
-				// Smooth fade-in (0..10%) and smooth fade-out (72..100%)
+				// Smooth fade-in (0..10%), bottom-bezel ~60ms ignition pop + gentle top cool-down, smooth fade-out (72..100%)
 				const float fin = std::clamp(u / 0.10f, 0.0f, 1.0f);
 				const float fout = std::clamp((1.0f - u) / 0.28f, 0.0f, 1.0f);
 				const float env = (fin * fin * (3.0f - 2.0f * fin)) * (fout * fout * (3.0f - 2.0f * fout));
+				const float ignitionPop = (1.0f + 0.40f * std::exp(-age / 0.06f)) * (1.0f - 0.12f * u);
 
 				// Uneven erratic electric crackle V-scroll
 				const int step = static_cast<int>(age * 18.0f);
@@ -1955,7 +1954,7 @@ namespace
 					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, env, 3.5f);
+							SetEffectAlpha(prop, env, 3.5f * ignitionPop);
 							if (prop->material) {
 								prop->material->texCoordOffset[0].x = 0.0f;
 								prop->material->texCoordOffset[0].y = vScroll;
@@ -1967,7 +1966,7 @@ namespace
 					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, env, 0.32f);
+							SetEffectAlpha(prop, env, 0.32f * ignitionPop);
 						}
 					}
 				}
@@ -1975,7 +1974,7 @@ namespace
 					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, env, 0.95f);
+							SetEffectAlpha(prop, env, 0.50f * ignitionPop);
 							if (prop->material) {
 								prop->material->texCoordOffset[0].x = 0.0f;
 								prop->material->texCoordOffset[0].y = vScroll;
@@ -1988,7 +1987,7 @@ namespace
 			}
 		}
 
-		// 2) Corner electric shield mesh (layered ShieldTesla_Hit.dds + VigGlow): damage + hit surge + break overload + 100% double-blink
+		// 2) Corner electric shield mesh (layered ShieldTesla_Hit.dds + VigGlow): damage + hit surge + break overload + 100% completion flash
 		const float vigA = std::clamp(std::max({ g_fpSweep.damageAlpha, blinkAlpha, hitAlpha, breakAlpha }), 0.0f, 1.0f);
 		const float vigScale = (g_fpSweep.breakActive || g_fpSweep.hitSurgeActive) ? 2.6f : 1.9f;
 		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
