@@ -1674,11 +1674,14 @@ namespace
 	{
 		if (!a_prop) return;
 		const float clamped = std::clamp(a_alpha, 0.0f, 1.0f);
-		a_prop->SetMaterialAlpha(clamped);  // verified in Todd's Treat 0x27cc140: writes BSEffectShaderMaterial::kBaseColor.a (+0x54)
-		a_prop->alpha = clamped;
 		if (a_baseScale >= 0.0f && a_prop->material) {
-			// verified in Todd's Treat 0x27ca020 (BSEffectShaderProperty::SetBaseColorScale): writes float at [material + 0x84]
+			// Linear intensity via fBaseColorScale (+0x84, verified Todd's Treat 0x27ca020) without double-squaring alpha
+			a_prop->SetMaterialAlpha(1.0f);
+			a_prop->alpha = 1.0f;
 			*reinterpret_cast<float*>(reinterpret_cast<std::uintptr_t>(a_prop->material) + 0x84) = a_baseScale * clamped;
+		} else {
+			a_prop->SetMaterialAlpha(clamped);  // verified in Todd's Treat 0x27cc140: writes BSEffectShaderMaterial::kBaseColor.a (+0x54)
+			a_prop->alpha = clamped;
 		}
 	}
 
@@ -1761,10 +1764,10 @@ namespace
 		const float dt = (g_fpSweep.lastTick > 0.0f) ? std::clamp(t - g_fpSweep.lastTick, 0.0f, 0.10f) : 0.016f;
 		g_fpSweep.lastTick = t;
 
-		// Reactive corner blue: rises as shield takes damage (100% -> 0%), glides smoothly back down while recharging
+		// Reactive corner blue: rises linearly as shield takes damage (100% -> 0%), glides smoothly back down while recharging
 		const float provisional = Clamp(GetAV(player, fx.charge) - wit->second.pending);
 		const float depletion = std::clamp(1.0f - provisional / 100.0f, 0.0f, 1.0f);
-		const float targetDmgAlpha = depletion * 0.85f;
+		const float targetDmgAlpha = depletion;
 		const float dampRate = (targetDmgAlpha > g_fpSweep.damageAlpha) ? 14.0f : 8.0f;
 		g_fpSweep.damageAlpha += (targetDmgAlpha - g_fpSweep.damageAlpha) * (1.0f - std::exp(-dampRate * dt));
 		if (std::fabs(g_fpSweep.damageAlpha - targetDmgAlpha) < 0.001f) g_fpSweep.damageAlpha = targetDmgAlpha;
@@ -1862,6 +1865,7 @@ namespace
 				const float vScroll = g_fpSweep.uvSeed + age * 8.2f + jitter + std::sin(age * 27.0f) * 0.35f;
 
 				if (auto* obj = r3d->GetObjectByName(kSweepGeo)) {
+					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 							SetEffectAlpha(prop, env, 3.5f);
@@ -1873,6 +1877,7 @@ namespace
 					}
 				}
 				if (auto* obj = r3d->GetObjectByName(kGlowGeo)) {
+					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 							SetEffectAlpha(prop, env, 0.32f);
@@ -1885,16 +1890,24 @@ namespace
 		}
 
 		// 2) Corner blue vignette: max(damage-driven blue, 100% completion blink)
-		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 0.90f);
+		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 1.0f);
 		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
 			if (vigA <= 0.002f) {
 				fn->flags.flags |= 1ull;
 			} else {
 				fn->flags.flags &= ~1ull;
 				if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
+					obj->flags.flags &= ~1ull;
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, vigA, 2.2f);
+							SetEffectAlpha(prop, vigA, 2.5f);
+							static int s_lastVigBucket = -1;
+							const int vb = static_cast<int>(vigA * 5.0f);
+							if (vb != s_lastVigBucket) {
+								s_lastVigBucket = vb;
+								REX::INFO("FP visor vig: charge={:.0f}% vigA={:.2f} scale={:.2f} parentOK={}",
+									provisional, vigA, 2.5f * vigA, r3d->parent == paRoot);
+							}
 						}
 					}
 				}
@@ -2135,10 +2148,10 @@ namespace
 		return false;
 	}
 
-	// True ONLY in the [DANGER] detection phase (player actively detected by a hostile in combat; never in [HIDDEN] or [CAUTION])
+	// True ONLY in the [DANGER] detection phase while NOT sneaking (player actively detected by a hostile in combat; never while sneaking, [HIDDEN], or [CAUTION])
 	bool InDangerPhase(RE::Actor* a_actor)
 	{
-		if (!a_actor || !a_actor->IsInCombat()) return false;
+		if (!a_actor || !a_actor->IsInCombat() || a_actor->IsSneaking()) return false;
 		if (a_actor == RE::PlayerCharacter::GetSingleton()) {
 			auto* lists = RE::ProcessLists::GetSingleton();
 			if (!lists) return false;
