@@ -1786,15 +1786,17 @@ namespace
 		float blinkAlpha = 0.0f;
 		if (g_fpSweep.blinkActive) {
 			const float bAge = std::max(0.0f, t - g_fpSweep.blinkBornAt);
-			constexpr float kBlinkIn = 0.08f;
-			constexpr float kBlinkOut = 0.42f;
-			if (bAge < kBlinkIn) {
-				const float k = bAge / kBlinkIn;
-				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
-			} else if (bAge < kBlinkIn + kBlinkOut) {
-				const float k = 1.0f - (bAge - kBlinkIn) / kBlinkOut;
-				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
-			} else {
+			auto pulse = [](float a_t, float a_start, float a_in, float a_out, float a_peak) {
+				const float lt = a_t - a_start;
+				if (lt <= 0.0f || lt >= a_in + a_out) return 0.0f;
+				const float k = (lt < a_in) ? (lt / a_in) : (1.0f - (lt - a_in) / a_out);
+				return a_peak * k * k * (3.0f - 2.0f * k);
+			};
+			// Synced to shieldtesla_recharged_beep.wav (beep 1 peak ~0.060s, beep 2 peak ~0.245s)
+			const float b1 = pulse(bAge, 0.035f, 0.025f, 0.110f, 0.55f);
+			const float b2 = pulse(bAge, 0.220f, 0.025f, 0.220f, 0.65f);
+			blinkAlpha = std::max(b1, b2);
+			if (bAge >= 0.47f) {
 				g_fpSweep.blinkActive = false;
 			}
 		}
