@@ -1508,11 +1508,11 @@ namespace
 				applyLayer(kHotCore, false, coreFade);
 
 				// Merged 3D HL2 starburst sparks (HitSparks -> HitSparks:0) oriented along ricochet direction
-				const float su = std::clamp(age / 0.22f, 0.0f, 1.0f);
+				const float su = std::clamp(age / 0.26f, 0.0f, 1.0f);
 				const float sEase = 1.0f - (1.0f - su) * (1.0f - su);
-				const float sWorldScl = 0.45f + 1.00f * sEase;
+				const float sWorldScl = 0.35f + 2.00f * sEase;
 				const float sLocalScl = sWorldScl / scl;
-				const float sAlpha = (su < 0.25f) ? 1.0f : std::pow(std::clamp((1.0f - su) / 0.75f, 0.0f, 1.0f), 2.0f);
+				const float sAlpha = (su < 0.22f) ? 1.0f : std::pow(std::clamp((1.0f - su) / 0.78f, 0.0f, 1.0f), 2.0f);
 				const auto& uz = it->sparkDir;
 				float ax = 0.0f, ay = 1.0f, az = 0.0f;
 				if (std::fabs(uz.y) > 0.95f) { ax = 1.0f; ay = 0.0f; }
