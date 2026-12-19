@@ -193,25 +193,55 @@ namespace
 		}
 	}
 
-	void LogFrameMats(RE::NiAVObject* a_obj, const char* a_tag, int& a_budget)
+	void LogFrameMats(RE::NiAVObject* a_obj, const char* a_tag, int& a_budget, bool a_clearPasses = false)
 	{
 		if (!a_obj || a_budget <= 0) return;
 		if (auto* geom = a_obj->IsGeometry()) {
 			if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 				const char* nm = prop->name.c_str();
 				if (nm && *nm && (std::strstr(nm, "Frame") || std::strstr(nm, "frame") || std::strstr(nm, "PA"))) {
-					const char* diff = "<null>";
-					if (auto* mat = static_cast<RE::BSLightingShaderMaterialBase*>(prop->material)) {
-						if (mat->diffuseTexture) diff = mat->diffuseTexture->name.c_str();
+					if (a_clearPasses) {
+						prop->DoClearRenderPasses();
+						prop->lastRenderPassState = 0x7FFFFFFF;
 					}
-					REX::INFO("  [{}] geom='{}' mat='{}' diff='{}'", a_tag, a_obj->name.c_str(), nm, diff ? diff : "<empty>");
+					const char* diff = "<null>";
+					bool hasRTex = false;
+					if (auto* mat = static_cast<RE::BSLightingShaderMaterialBase*>(prop->material)) {
+						if (mat->diffuseTexture) {
+							diff = mat->diffuseTexture->name.c_str();
+							hasRTex = (mat->diffuseTexture->rendererTexture != nullptr);
+						}
+					}
+					REX::INFO("  [{}] geom='{}' culled={} mat='{}' diff='{}' rtex={}",
+						a_tag, a_obj->name.c_str(), (geom->flags.flags & 1ull) != 0, nm, diff ? diff : "<empty>", hasRTex);
 					--a_budget;
 				}
 			}
 		}
 		if (auto* node = a_obj->IsNode()) {
 			for (auto& ch : node->children) {
-				if (ch) LogFrameMats(ch.get(), a_tag, a_budget);
+				if (ch) LogFrameMats(ch.get(), a_tag, a_budget, a_clearPasses);
+			}
+		}
+	}
+
+	void ForceResetFramePropName(RE::NiAVObject* a_obj, bool a_toSentinel)
+	{
+		if (!a_obj) return;
+		static const RE::BSFixedString kBaseFrame{ "Materials\\actors\\powerarmor\\frame\\PowerArmorFrame.bgsm" };
+		static const RE::BSFixedString kSentFrame{ "Materials\\__reset_pa_frame.bgsm" };
+		if (auto* geom = a_obj->IsGeometry()) {
+			if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+				if (a_toSentinel) {
+					if (prop->name == kBaseFrame) prop->name = kSentFrame;
+				} else {
+					if (prop->name == kSentFrame) prop->name = kBaseFrame;
+				}
+			}
+		}
+		if (auto* node = a_obj->IsNode()) {
+			for (auto& ch : node->children) {
+				if (ch) ForceResetFramePropName(ch.get(), a_toSentinel);
 			}
 		}
 	}
@@ -227,16 +257,41 @@ namespace
 			s_lastLoggedSwap[a_ref->GetFormID()] = a_swap->GetFormID();
 			int b1 = 6;
 			REX::INFO("Applying MSWP {:08X} to {:08X} (entries={}):", a_swap->GetFormID(), a_ref->GetFormID(), a_swap->swapMap.size());
-			LogFrameMats(root, "before", b1);
+			LogFrameMats(root, "before", b1, false);
 		}
-		// Reset any previously swapped paint material back to base PowerArmorFrame.bgsm first so switching between paints ALWAYS matches!
-		if (g.standardSwap && a_swap != g.standardSwap) {
+		if (a_swap == g.standardSwap) {
+			// BGSModelMaterialSwap::Apply skips in==out, so use sentinel name to force reload of base PowerArmorFrame.bgsm
+			ForceResetFramePropName(root, true);
 			ApplyMaterialSwap(root, g.standardSwap);
+			ForceResetFramePropName(root, false);
+		} else {
+			ApplyMaterialSwap(root, a_swap);
 		}
-		ApplyMaterialSwap(root, a_swap);
+		int b2 = logDetail ? 6 : 0;
 		if (logDetail) {
-			int b2 = 6;
-			LogFrameMats(root, "after", b2);
+			LogFrameMats(root, "after", b2, true);
+		} else {
+			int dummy = 6;
+			// still clear render passes on frame geometry
+			std::function<void(RE::NiAVObject*)> clearFn = [&](RE::NiAVObject* a_o) {
+				if (!a_o || dummy <= 0) return;
+				if (auto* geom = a_o->IsGeometry()) {
+					if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+						const char* nm = prop->name.c_str();
+						if (nm && *nm && (std::strstr(nm, "Frame") || std::strstr(nm, "frame") || std::strstr(nm, "PA"))) {
+							prop->DoClearRenderPasses();
+							prop->lastRenderPassState = 0x7FFFFFFF;
+							--dummy;
+						}
+					}
+				}
+				if (auto* node = a_o->IsNode()) {
+					for (auto& ch : node->children) {
+						if (ch) clearFn(ch.get());
+					}
+				}
+			};
+			clearFn(root);
 		}
 	}
 
@@ -1067,8 +1122,10 @@ namespace
 			if (auto* form = factory->DoCreate()) {
 				if (auto* swap = form->As<RE::BGSMaterialSwap>()) {
 					const RE::BSFixedString baseMat{ "actors\\PowerArmor\\Frame\\PowerArmorFrame.bgsm" };
+					const RE::BSFixedString sentMat{ "__reset_pa_frame.bgsm" };
 					const RE::BSFixedString baseHands{ "actors\\PowerArmor\\Frame\\PowerArmor_Frame_Hands.bgsm" };
 					swap->swapMap.emplace(baseMat, RE::BGSMaterialSwap::Entry{ baseMat, -1.0f });
+					swap->swapMap.emplace(sentMat, RE::BGSMaterialSwap::Entry{ baseMat, -1.0f });
 					swap->swapMap.emplace(baseHands, RE::BGSMaterialSwap::Entry{ baseHands, -1.0f });
 					for (auto* mod : g.paints) {
 						if (auto* ms = SwapOfMod(mod)) {

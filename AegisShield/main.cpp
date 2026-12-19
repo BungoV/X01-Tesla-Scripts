@@ -1001,10 +1001,15 @@ namespace
 		if (fx.sdActive && !w.active.Active()) w.active.Play(fx.sdActive, a);
 	}
 
+	void CancelFPRechargeSweep();
+
 	void InterruptRecharge(Wearer& w)
 	{
 		w.recharging = false;
 		w.rechargeLoop.Stop();
+		if (auto* p = RE::PlayerCharacter::GetSingleton(); p && w.id == p->GetFormID()) {
+			CancelFPRechargeSweep();
+		}
 	}
 
 	void ResetRechargeClock(Wearer& w)
@@ -1147,7 +1152,8 @@ namespace
 	}
 
 	void SpawnGroundSpark(RE::Actor* a_owner, const RE::NiPoint3& a_pos, float t, RE::Actor* a_follow = nullptr, const RE::NiPoint3* a_normal = nullptr);
-	void StartFPRechargeSweep(RE::Actor* a_player, float t);
+	void StartFPRechargeSweep(RE::Actor* a_player, float t, float a_duration = 1.50f);
+	void StartFPRechargeBlink(RE::Actor* a_player, float t);
 
 	// AEGISShieldScript.OnHit's work for the hits the hook recorded
 	void ProcessHits(Wearer& w, RE::Actor* a, float t)
@@ -1236,7 +1242,7 @@ namespace
 			w.rechargingFromZero = false;
 			w.rechargeLoop.Stop();
 			PlayOnce(fx.sdRecharged, a);
-			if (a == RE::PlayerCharacter::GetSingleton()) StartFPRechargeSweep(a, Now());
+			if (a == RE::PlayerCharacter::GetSingleton()) StartFPRechargeBlink(a, Now());
 			REX::INFO("{:08X}: shield recharged (100%)", a->GetFormID());
 		}
 		SetAV(a, fx.charge, next);
@@ -1257,6 +1263,10 @@ namespace
 		if (fx.rechargeStart) {
 			AddSpell(a, fx.rechargeStart);
 			w.rechargePulseUntil = t + cfg.rechargeStartSpellLinger;
+		}
+		if (a == RE::PlayerCharacter::GetSingleton()) {
+			const float rem = std::clamp(EffectiveRechargeTime(w, a) * (1.0f - w.lastCharge / 100.0f), 0.70f, 1.80f);
+			StartFPRechargeSweep(a, t, rem);
 		}
 	}
 
@@ -1636,7 +1646,8 @@ namespace
 
 	// First-person Halo-style PA HUD shield visor overlay (attached to PowerArmorGeometry::paDashDials):
 	//  - Corner blue vignette scales smoothly with shield damage (0% at full -> stronger as shield depletes, fades back down during recharge)
-	//  - On full recharge completion: smooth corner blink + bottom-to-top lightning sweep with smooth fade-in & fade-out
+	//  - At recharge START: bottom-to-top lightning sweep synced to recharge duration with smooth fade-in & fade-out
+	//  - At recharge END (100%): crisp smooth corner blink
 	struct FPRechargeSweep
 	{
 		RE::ObjectRefHandle ref;
@@ -1646,18 +1657,29 @@ namespace
 		bool  sweepActive{ false };
 		float sweepBornAt{ 0.0f };
 		float sweepDuration{ 1.50f };
+		bool  blinkActive{ false };
+		float blinkBornAt{ 0.0f };
 		float uvSeed{ 0.0f };
 		float damageAlpha{ 0.0f };
 		float lastTick{ 0.0f };
 	};
 	FPRechargeSweep g_fpSweep;
 
-	void SetEffectAlpha(RE::BSShaderProperty* a_prop, float a_alpha)
+	void CancelFPRechargeSweep()
+	{
+		g_fpSweep.sweepActive = false;
+	}
+
+	void SetEffectAlpha(RE::BSShaderProperty* a_prop, float a_alpha, float a_baseScale = -1.0f)
 	{
 		if (!a_prop) return;
 		const float clamped = std::clamp(a_alpha, 0.0f, 1.0f);
 		a_prop->SetMaterialAlpha(clamped);  // verified in Todd's Treat 0x27cc140: writes BSEffectShaderMaterial::kBaseColor.a (+0x54)
 		a_prop->alpha = clamped;
+		if (a_baseScale >= 0.0f && a_prop->material) {
+			// verified in Todd's Treat 0x27ca020 (BSEffectShaderProperty::SetBaseColorScale): writes float at [material + 0x84]
+			*reinterpret_cast<float*>(reinterpret_cast<std::uintptr_t>(a_prop->material) + 0x84) = a_baseScale * clamped;
+		}
 	}
 
 	void StopFPRechargeSweep()
@@ -1691,18 +1713,30 @@ namespace
 		}
 	}
 
-	void StartFPRechargeSweep(RE::Actor* a_player, float t)
+	void StartFPRechargeSweep(RE::Actor* a_player, float t, float a_duration)
 	{
 		if (!fx.fpRechargeSweep || !a_player) return;
 		g_fpSweep.sweepActive = true;
 		g_fpSweep.sweepBornAt = t;
-		g_fpSweep.sweepDuration = 1.50f;
+		g_fpSweep.sweepDuration = std::clamp(a_duration, 0.60f, 2.00f);
 		g_fpSweep.uvSeed = RandF(0.0f, 1.0f);
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		if (cam && cam->QCameraEquals(RE::CameraState::kFirstPerson)) {
 			EnsureFPVisorSpawned(a_player);
 		}
-		REX::INFO("FP recharge sweep triggered (attached={})", g_fpSweep.attached3D != nullptr);
+		REX::INFO("FP recharge sweep started (dur={:.2f}s, attached={})", g_fpSweep.sweepDuration, g_fpSweep.attached3D != nullptr);
+	}
+
+	void StartFPRechargeBlink(RE::Actor* a_player, float t)
+	{
+		if (!fx.fpRechargeSweep || !a_player) return;
+		g_fpSweep.blinkActive = true;
+		g_fpSweep.blinkBornAt = t;
+		auto* cam = RE::PlayerCamera::GetSingleton();
+		if (cam && cam->QCameraEquals(RE::CameraState::kFirstPerson)) {
+			EnsureFPVisorSpawned(a_player);
+		}
+		REX::INFO("FP recharge completion blink triggered");
 	}
 
 	void FPRechargeSweepTick(float t)
@@ -1730,7 +1764,7 @@ namespace
 		// Reactive corner blue: rises as shield takes damage (100% -> 0%), glides smoothly back down while recharging
 		const float provisional = Clamp(GetAV(player, fx.charge) - wit->second.pending);
 		const float depletion = std::clamp(1.0f - provisional / 100.0f, 0.0f, 1.0f);
-		const float targetDmgAlpha = depletion * 0.62f;
+		const float targetDmgAlpha = depletion * 0.85f;
 		const float dampRate = (targetDmgAlpha > g_fpSweep.damageAlpha) ? 14.0f : 8.0f;
 		g_fpSweep.damageAlpha += (targetDmgAlpha - g_fpSweep.damageAlpha) * (1.0f - std::exp(-dampRate * dt));
 		if (std::fabs(g_fpSweep.damageAlpha - targetDmgAlpha) < 0.001f) g_fpSweep.damageAlpha = targetDmgAlpha;
@@ -1746,9 +1780,25 @@ namespace
 			}
 		}
 
+		float blinkAlpha = 0.0f;
+		if (g_fpSweep.blinkActive) {
+			const float bAge = std::max(0.0f, t - g_fpSweep.blinkBornAt);
+			constexpr float kBlinkIn = 0.08f;
+			constexpr float kBlinkOut = 0.42f;
+			if (bAge < kBlinkIn) {
+				const float k = bAge / kBlinkIn;
+				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
+			} else if (bAge < kBlinkIn + kBlinkOut) {
+				const float k = 1.0f - (bAge - kBlinkIn) / kBlinkOut;
+				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
+			} else {
+				g_fpSweep.blinkActive = false;
+			}
+		}
+
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		const bool inFP = cam && cam->QCameraEquals(RE::CameraState::kFirstPerson);
-		const bool wantVisible = inFP && (g_fpSweep.sweepActive || g_fpSweep.damageAlpha > 0.002f);
+		const bool wantVisible = inFP && (g_fpSweep.sweepActive || g_fpSweep.blinkActive || g_fpSweep.damageAlpha > 0.002f);
 
 		if (wantVisible && !g_fpSweep.attached3D && !g_fpSweep.ref.get()) {
 			EnsureFPVisorSpawned(player);
@@ -1776,6 +1826,13 @@ namespace
 			REX::INFO("FP visor 3D ready: inHUD=true sn={} sg={} glow={} fg={}",
 				r3d->GetObjectByName(kSweepNode) != nullptr, r3d->GetObjectByName(kSweepGeo) != nullptr,
 				r3d->GetObjectByName(kGlowGeo) != nullptr, r3d->GetObjectByName(kFlashGeo) != nullptr);
+		} else if (r3d->parent != paRoot) {
+			// Explosion auto-expires after ~1.5s and detaches its 3D — re-attach our kept NiPointer straight back onto paDashDials!
+			if (r3d->parent) r3d->parent->DetachChild(r3d);
+			r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
+			r3d->local.rotate.MakeIdentity();
+			r3d->SetLocalScale(1.0f);
+			paRoot->AttachChild(r3d, true);
 		}
 
 		if (!wantVisible) {
@@ -1785,7 +1842,7 @@ namespace
 		r3d->flags.flags &= ~1ull;
 		r3d->fadeAmount = 1.0f;
 
-		// 1) Lightning bolt + faint blur halo (only active during full-recharge completion sweep)
+		// 1) Lightning bolt + faint blur halo (sweeps bottom-to-top during shield recharge)
 		if (auto* sn = r3d->GetObjectByName(kSweepNode)) {
 			if (g_fpSweep.sweepActive) {
 				sn->flags.flags &= ~1ull;
@@ -1807,7 +1864,7 @@ namespace
 				if (auto* obj = r3d->GetObjectByName(kSweepGeo)) {
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, env);
+							SetEffectAlpha(prop, env, 3.5f);
 							if (prop->material) {
 								prop->material->texCoordOffset[0].x = 0.0f;
 								prop->material->texCoordOffset[0].y = vScroll;
@@ -1818,7 +1875,7 @@ namespace
 				if (auto* obj = r3d->GetObjectByName(kGlowGeo)) {
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, env);
+							SetEffectAlpha(prop, env, 0.32f);
 						}
 					}
 				}
@@ -1827,18 +1884,8 @@ namespace
 			}
 		}
 
-		// 2) Corner blue vignette: max(damage-driven blue, full-recharge completion blink)
-		float blinkAlpha = 0.0f;
-		if (g_fpSweep.sweepActive) {
-			if (u < 0.08f) {
-				const float k = u / 0.08f;
-				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
-			} else if (u < 0.42f) {
-				const float k = 1.0f - (u - 0.08f) / 0.34f;
-				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
-			}
-		}
-		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 0.72f);
+		// 2) Corner blue vignette: max(damage-driven blue, 100% completion blink)
+		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 0.90f);
 		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
 			if (vigA <= 0.002f) {
 				fn->flags.flags |= 1ull;
@@ -1847,7 +1894,7 @@ namespace
 				if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
 					if (auto* geom = obj->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-							SetEffectAlpha(prop, vigA);
+							SetEffectAlpha(prop, vigA, 2.2f);
 						}
 					}
 				}
