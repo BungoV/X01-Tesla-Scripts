@@ -1563,6 +1563,7 @@ namespace
 					if (auto* obj = r3d->GetObjectByName(a_name)) {
 						if (auto* geom = obj->IsGeometry()) {
 							if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+								prop->SetMaterialAlpha(a_alpha);
 								prop->alpha = a_alpha;
 								if (a_scroll && prop->material) {
 									prop->material->texCoordOffset[0].x = it->uvU + age * 6.5f + static_cast<float>(step) * 0.37f;
@@ -1614,6 +1615,7 @@ namespace
 					sg->worldBound.fRadius = 100.0f;
 					if (auto* geom = sg->IsGeometry()) {
 						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							prop->SetMaterialAlpha(sAlpha);
 							prop->alpha = sAlpha;
 						}
 					}
@@ -1632,19 +1634,31 @@ namespace
 		}
 	}
 
-	// First-person Halo-style shield full-recharge visor sweep + corner/edge vignette
-	// Attached directly into PowerArmorGeometry's 1st-person PA HUD 3D scene (next to PADashPipboyScreen / PADashDials01)
+	// First-person Halo-style PA HUD shield visor overlay (attached to PowerArmorGeometry::paDashDials):
+	//  - Corner blue vignette scales smoothly with shield damage (0% at full -> stronger as shield depletes, fades back down during recharge)
+	//  - On full recharge completion: smooth corner blink + bottom-to-top lightning sweep with smooth fade-in & fade-out
 	struct FPRechargeSweep
 	{
 		RE::ObjectRefHandle ref;
 		RE::NiPointer<RE::NiAVObject> attached3D;
-		float bornAt{ 0.0f };
-		float expireAt{ 0.0f };
 		bool  seen3D{ false };
 		bool  inHUD{ false };
+		bool  sweepActive{ false };
+		float sweepBornAt{ 0.0f };
+		float sweepDuration{ 1.50f };
 		float uvSeed{ 0.0f };
+		float damageAlpha{ 0.0f };
+		float lastTick{ 0.0f };
 	};
 	FPRechargeSweep g_fpSweep;
+
+	void SetEffectAlpha(RE::BSShaderProperty* a_prop, float a_alpha)
+	{
+		if (!a_prop) return;
+		const float clamped = std::clamp(a_alpha, 0.0f, 1.0f);
+		a_prop->SetMaterialAlpha(clamped);  // verified in Todd's Treat 0x27cc140: writes BSEffectShaderMaterial::kBaseColor.a (+0x54)
+		a_prop->alpha = clamped;
+	}
 
 	void StopFPRechargeSweep()
 	{
@@ -1663,30 +1677,84 @@ namespace
 		g_fpSweep = {};
 	}
 
+	void EnsureFPVisorSpawned(RE::Actor* a_player)
+	{
+		if (!fx.fpRechargeSweep || !a_player || g_fpSweep.attached3D || g_fpSweep.ref.get()) return;
+		auto* cam = RE::PlayerCamera::GetSingleton();
+		if (!cam || !cam->cameraRoot) return;
+		const auto pos = cam->cameraRoot->world.translate;
+		if (auto* ref = PlaceAtPos(a_player, fx.fpRechargeSweep, pos)) {
+			g_fpSweep.ref = ref->GetHandle();
+			g_fpSweep.seen3D = false;
+			g_fpSweep.inHUD = false;
+			REX::INFO("FP visor overlay spawned (ref={:08X})", ref->GetFormID());
+		}
+	}
+
 	void StartFPRechargeSweep(RE::Actor* a_player, float t)
 	{
 		if (!fx.fpRechargeSweep || !a_player) return;
-		StopFPRechargeSweep();
+		g_fpSweep.sweepActive = true;
+		g_fpSweep.sweepBornAt = t;
+		g_fpSweep.sweepDuration = 1.50f;
+		g_fpSweep.uvSeed = RandF(0.0f, 1.0f);
 		auto* cam = RE::PlayerCamera::GetSingleton();
-		if (!cam || !cam->QCameraEquals(RE::CameraState::kFirstPerson) || !cam->cameraRoot) return;
-		const auto pos = cam->cameraRoot->world.translate;
-		if (auto* ref = PlaceAtPos(a_player, fx.fpRechargeSweep, pos)) {
-			g_fpSweep = { ref->GetHandle(), {}, t, t + 1.80f, false, false, RandF(0.0f, 1.0f) };
-			REX::INFO("FP recharge sweep triggered (ref={:08X})", ref->GetFormID());
+		if (cam && cam->QCameraEquals(RE::CameraState::kFirstPerson)) {
+			EnsureFPVisorSpawned(a_player);
 		}
+		REX::INFO("FP recharge sweep triggered (attached={})", g_fpSweep.attached3D != nullptr);
 	}
 
 	void FPRechargeSweepTick(float t)
 	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto wit = player ? g_wearers.find(player->GetFormID()) : g_wearers.end();
+		if (!player || player->IsDead(false) || wit == g_wearers.end() || !wit->second.started) {
+			if (g_fpSweep.attached3D || g_fpSweep.ref.get()) StopFPRechargeSweep();
+			else g_fpSweep = {};
+			return;
+		}
+
+		auto* paGeom = RE::PowerArmorGeometry::GetSingleton();
+		RE::NiNode* paRoot = paGeom ? (paGeom->paDashDials ? paGeom->paDashDials.get() : paGeom->pipboyPAGlass.get()) : nullptr;
+		if (!paRoot) {
+			// Player exited Power Armor — tear down HUD attachment cleanly
+			if (g_fpSweep.attached3D || g_fpSweep.ref.get()) StopFPRechargeSweep();
+			else g_fpSweep = {};
+			return;
+		}
+
+		const float dt = (g_fpSweep.lastTick > 0.0f) ? std::clamp(t - g_fpSweep.lastTick, 0.0f, 0.10f) : 0.016f;
+		g_fpSweep.lastTick = t;
+
+		// Reactive corner blue: rises as shield takes damage (100% -> 0%), glides smoothly back down while recharging
+		const float provisional = Clamp(GetAV(player, fx.charge) - wit->second.pending);
+		const float depletion = std::clamp(1.0f - provisional / 100.0f, 0.0f, 1.0f);
+		const float targetDmgAlpha = depletion * 0.62f;
+		const float dampRate = (targetDmgAlpha > g_fpSweep.damageAlpha) ? 14.0f : 8.0f;
+		g_fpSweep.damageAlpha += (targetDmgAlpha - g_fpSweep.damageAlpha) * (1.0f - std::exp(-dampRate * dt));
+		if (std::fabs(g_fpSweep.damageAlpha - targetDmgAlpha) < 0.001f) g_fpSweep.damageAlpha = targetDmgAlpha;
+
+		float u = 0.0f;
+		float age = 0.0f;
+		if (g_fpSweep.sweepActive) {
+			age = std::max(0.0f, t - g_fpSweep.sweepBornAt);
+			u = age / std::max(0.05f, g_fpSweep.sweepDuration);
+			if (u >= 1.0f) {
+				g_fpSweep.sweepActive = false;
+				u = 1.0f;
+			}
+		}
+
+		auto* cam = RE::PlayerCamera::GetSingleton();
+		const bool inFP = cam && cam->QCameraEquals(RE::CameraState::kFirstPerson);
+		const bool wantVisible = inFP && (g_fpSweep.sweepActive || g_fpSweep.damageAlpha > 0.002f);
+
+		if (wantVisible && !g_fpSweep.attached3D && !g_fpSweep.ref.get()) {
+			EnsureFPVisorSpawned(player);
+		}
+
 		auto ref = g_fpSweep.ref.get();
-		if (!ref && !g_fpSweep.attached3D) {
-			g_fpSweep = {};
-			return;
-		}
-		if (t >= g_fpSweep.expireAt) {
-			StopFPRechargeSweep();
-			return;
-		}
 		RE::NiAVObject* r3d = g_fpSweep.attached3D ? g_fpSweep.attached3D.get() : (ref ? ref->Get3D() : nullptr);
 		if (!r3d) return;
 
@@ -1698,84 +1766,94 @@ namespace
 
 		if (!g_fpSweep.seen3D) {
 			g_fpSweep.seen3D = true;
-			g_fpSweep.bornAt = t;
-			g_fpSweep.expireAt = t + 1.50f;
-			// Reparent straight onto PowerArmorGeometry::paDashDials (PADashDials01 root node — exact same parent as our FusionSkope PA HUD preview!)
-			auto* paGeom = RE::PowerArmorGeometry::GetSingleton();
-			RE::NiNode* paRoot = paGeom ? (paGeom->paDashDials ? paGeom->paDashDials.get() : paGeom->pipboyPAGlass.get()) : nullptr;
-			if (paRoot) {
-				g_fpSweep.attached3D.reset(r3d);
-				if (r3d->parent) r3d->parent->DetachChild(r3d);
-				r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
-				r3d->local.rotate.MakeIdentity();
-				r3d->SetLocalScale(1.0f);
-				paRoot->AttachChild(r3d, true);
-				g_fpSweep.inHUD = true;
-			}
-			REX::INFO("FP sweep 3D ready: inHUD={} paGeom={} dials={} dialsParent={} sn={} sg={} glow={} fg={}",
-				g_fpSweep.inHUD, paGeom != nullptr, paGeom && paGeom->paDashDials != nullptr,
-				paGeom && paGeom->paDashDials && paGeom->paDashDials->parent != nullptr,
+			g_fpSweep.attached3D.reset(r3d);
+			if (r3d->parent) r3d->parent->DetachChild(r3d);
+			r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
+			r3d->local.rotate.MakeIdentity();
+			r3d->SetLocalScale(1.0f);
+			paRoot->AttachChild(r3d, true);
+			g_fpSweep.inHUD = true;
+			REX::INFO("FP visor 3D ready: inHUD=true sn={} sg={} glow={} fg={}",
 				r3d->GetObjectByName(kSweepNode) != nullptr, r3d->GetObjectByName(kSweepGeo) != nullptr,
 				r3d->GetObjectByName(kGlowGeo) != nullptr, r3d->GetObjectByName(kFlashGeo) != nullptr);
 		}
-		auto* cam = RE::PlayerCamera::GetSingleton();
-		if (!cam || !cam->QCameraEquals(RE::CameraState::kFirstPerson)) {
-			r3d->flags.flags |= 1ull;  // hide immediately if player toggles to 3rd person
+
+		if (!wantVisible) {
+			r3d->flags.flags |= 1ull;
 			return;
 		}
 		r3d->flags.flags &= ~1ull;
 		r3d->fadeAmount = 1.0f;
-		const float age = std::max(0.0f, t - g_fpSweep.bornAt);
-		const float life = std::max(0.05f, g_fpSweep.expireAt - g_fpSweep.bornAt);
-		const float u = std::clamp(age / life, 0.0f, 1.0f);
 
-		const float ease = 1.0f - (1.0f - u) * (1.0f - u);
-		const float sweepZ = -105.0f + 265.0f * ease;  // full off-screen bottom -> top across PADashDials01 visor Z=[-75..+115]
-		const float env = std::min(1.0f, u * 18.0f) * std::min(1.0f, (1.0f - u) * 18.0f);
-
-		// Uneven erratic electric crackle V-scroll (breaks up any repeating scroll pattern)
-		const int step = static_cast<int>(age * 18.0f);
-		const float h = std::sin(static_cast<float>(step) * 12.9898f + g_fpSweep.uvSeed * 78.233f) * 43758.5453f;
-		const float jitter = (h - std::floor(h)) * 0.85f;
-		const float vScroll = g_fpSweep.uvSeed + age * 8.2f + jitter + std::sin(age * 27.0f) * 0.35f;
-
+		// 1) Lightning bolt + faint blur halo (only active during full-recharge completion sweep)
 		if (auto* sn = r3d->GetObjectByName(kSweepNode)) {
-			sn->SetLocalTranslate(RE::NiPoint3(0.0f, 0.0f, sweepZ));
+			if (g_fpSweep.sweepActive) {
+				sn->flags.flags &= ~1ull;
+				const float ease = 1.0f - (1.0f - u) * (1.0f - u);
+				const float sweepZ = -105.0f + 265.0f * ease;  // full off-screen bottom -> top across PADashDials01 visor
+				sn->SetLocalTranslate(RE::NiPoint3(0.0f, 0.0f, sweepZ));
+
+				// Smooth fade-in (0..10%) and smooth fade-out (72..100%)
+				const float fin = std::clamp(u / 0.10f, 0.0f, 1.0f);
+				const float fout = std::clamp((1.0f - u) / 0.28f, 0.0f, 1.0f);
+				const float env = (fin * fin * (3.0f - 2.0f * fin)) * (fout * fout * (3.0f - 2.0f * fout));
+
+				// Uneven erratic electric crackle V-scroll
+				const int step = static_cast<int>(age * 18.0f);
+				const float h = std::sin(static_cast<float>(step) * 12.9898f + g_fpSweep.uvSeed * 78.233f) * 43758.5453f;
+				const float jitter = (h - std::floor(h)) * 0.85f;
+				const float vScroll = g_fpSweep.uvSeed + age * 8.2f + jitter + std::sin(age * 27.0f) * 0.35f;
+
+				if (auto* obj = r3d->GetObjectByName(kSweepGeo)) {
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, env);
+							if (prop->material) {
+								prop->material->texCoordOffset[0].x = 0.0f;
+								prop->material->texCoordOffset[0].y = vScroll;
+							}
+						}
+					}
+				}
+				if (auto* obj = r3d->GetObjectByName(kGlowGeo)) {
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, env);
+						}
+					}
+				}
+			} else {
+				sn->flags.flags |= 1ull;
+			}
 		}
-		if (auto* obj = r3d->GetObjectByName(kSweepGeo)) {
-			if (auto* geom = obj->IsGeometry()) {
-				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-					prop->alpha = env;
-					if (prop->material) {
-						prop->material->texCoordOffset[0].x = 0.0f;
-						prop->material->texCoordOffset[0].y = vScroll;
+
+		// 2) Corner blue vignette: max(damage-driven blue, full-recharge completion blink)
+		float blinkAlpha = 0.0f;
+		if (g_fpSweep.sweepActive) {
+			if (u < 0.08f) {
+				const float k = u / 0.08f;
+				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
+			} else if (u < 0.42f) {
+				const float k = 1.0f - (u - 0.08f) / 0.34f;
+				blinkAlpha = 0.55f * k * k * (3.0f - 2.0f * k);
+			}
+		}
+		const float vigA = std::clamp(std::max(g_fpSweep.damageAlpha, blinkAlpha), 0.0f, 0.72f);
+		if (auto* fn = r3d->GetObjectByName(kFlashNode)) {
+			if (vigA <= 0.002f) {
+				fn->flags.flags |= 1ull;
+			} else {
+				fn->flags.flags &= ~1ull;
+				if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
+					if (auto* geom = obj->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							SetEffectAlpha(prop, vigA);
+						}
 					}
 				}
 			}
 		}
-		if (auto* obj = r3d->GetObjectByName(kGlowGeo)) {
-			if (auto* geom = obj->IsGeometry()) {
-				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-					prop->alpha = env;
-				}
-			}
-		}
-		if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
-			if (auto* geom = obj->IsGeometry()) {
-				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-					// Smooth fast fade-in (0..0.18s), then snappy fade-out (0.18..0.75s) so it feels like a crisp recharge surge
-					float vigA = 0.0f;
-					if (u < 0.12f) {
-						const float k = u / 0.12f;
-						vigA = 0.55f * k * k;
-					} else if (u < 0.50f) {
-						const float k = (u - 0.12f) / 0.38f;
-						vigA = 0.55f * (1.0f - k) * (1.0f - k);
-					}
-					prop->alpha = vigA;
-				}
-			}
-		}
+
 		RE::NiUpdateData ud{};
 		r3d->Update(ud);
 	}
@@ -2384,23 +2462,38 @@ namespace
 
 	void GlowTick(float t)
 	{
+		static const RE::BSFixedString kPlainTorso{ "X01_Torso:0" };
+		static const RE::BSFixedString kTeslaTorsoGlow{ "X01_Torso_Tesla_GlowBlue:0" };
 		std::unordered_set<std::uint64_t> seen;
 		ForEachActor([&](RE::Actor* a) {
 			if (a->IsDead(false)) return;
 			for (std::size_t i = 0; i < fx.glows.size(); ++i) {
 				auto& gd = fx.glows[i];
 				if (!gd.vfx) continue;
-				auto inst = RunningEffect(a, gd.effect);
+				const RE::ActiveEffect* inst = RunningEffect(a, gd.effect);
+				std::uint16_t uid = inst ? inst->uniqueID : 0u;
+				// Pre-spawned / Quantum X-01 torsos use X01_Torso.nif without OMOD 0x214D (so MGEF 0x008B isn't running).
+				// Detect X01_Torso:0 (without Tesla GlowBlue) on the worn 3D so the back fan spins on ALL X-01 suits!
+				if (!inst && (gd.vfx->GetFormID() & 0xFFFFFF) == 0x2375) {
+					if (auto* a3d = a->Get3D()) {
+						if (auto* torsoNode = a3d->GetObjectByName(kPlainTorso)) {
+							if (!a3d->GetObjectByName(kTeslaTorsoGlow)) {
+								inst = reinterpret_cast<const RE::ActiveEffect*>(torsoNode);
+								uid = 0xFFFFu;
+							}
+						}
+					}
+				}
 				if (!inst) continue;
 				const auto key = (static_cast<std::uint64_t>(a->GetFormID()) << 32) | i;
 				seen.insert(key);
 				auto& g = g_glow[key];
-				if (g.instance != inst || g.uid != inst->uniqueID) {  // OnEffectStart (new instance)
+				if (g.instance != inst || g.uid != uid) {  // OnEffectStart (new instance)
 					if (g.playing || !g.cleaned) {
 						StopVFX(gd.vfx, a);  // the old instance's glow (OnEffectFinish) / leftovers from before a load
 					}
 					g.instance = inst;
-					g.uid = inst->uniqueID;
+					g.uid = uid;
 					g.playing = false;
 					g.cleaned = true;
 					g.startAt = t + gd.wait;
@@ -2542,9 +2635,15 @@ namespace
 		const bool alive = root && !a_ref->IsDisabled() && !a_ref->IsDeleted();
 		int turnedOn = 0;
 		bool anyActive = false;
+		static const RE::BSFixedString kPlainTorso{ "X01_Torso:0" };
+		static const RE::BSFixedString kTeslaTorsoGlow{ "X01_Torso_Tesla_GlowBlue:0" };
 		for (std::size_t i = 0; i < n; ++i) {
 			auto& slot = fx.frameVFX[i];
 			RE::NiAVObject* node = alive ? root->GetObjectByName(slot.nodeName) : nullptr;
+			// Pre-spawned / Quantum X-01 torsos use X01_Torso.nif (shape X01_Torso:0, no X01_Torso_NoUpgrade:0)
+			if (!node && alive && i == 0 && !root->GetObjectByName(kTeslaTorsoGlow)) {
+				node = root->GetObjectByName(kPlainTorso);
+			}
 			if (!node) {
 				if (f.nodes[i]) {
 					StopVFX(slot.vfx, a_ref);

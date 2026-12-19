@@ -193,21 +193,25 @@ namespace
 		}
 	}
 
-	void LogFrameMatsOnce(RE::NiAVObject* a_obj, int& a_budget)
+	void LogFrameMats(RE::NiAVObject* a_obj, const char* a_tag, int& a_budget)
 	{
 		if (!a_obj || a_budget <= 0) return;
 		if (auto* geom = a_obj->IsGeometry()) {
-			if (auto* prop = geom->properties[1].get()) {
+			if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
 				const char* nm = prop->name.c_str();
 				if (nm && *nm && (std::strstr(nm, "Frame") || std::strstr(nm, "frame") || std::strstr(nm, "PA"))) {
-					REX::INFO("  frame geom='{}' mat='{}'", a_obj->name.c_str(), nm);
+					const char* diff = "<null>";
+					if (auto* mat = static_cast<RE::BSLightingShaderMaterialBase*>(prop->material)) {
+						if (mat->diffuseTexture) diff = mat->diffuseTexture->name.c_str();
+					}
+					REX::INFO("  [{}] geom='{}' mat='{}' diff='{}'", a_tag, a_obj->name.c_str(), nm, diff ? diff : "<empty>");
 					--a_budget;
 				}
 			}
 		}
 		if (auto* node = a_obj->IsNode()) {
 			for (auto& ch : node->children) {
-				if (ch) LogFrameMatsOnce(ch.get(), a_budget);
+				if (ch) LogFrameMats(ch.get(), a_tag, a_budget);
 			}
 		}
 	}
@@ -217,19 +221,23 @@ namespace
 		if (!a_ref || !a_swap) return;
 		auto* root = a_ref->Get3D();
 		if (!root) return;
-		static bool s_loggedMats = false;
-		if (!s_loggedMats) {
-			s_loggedMats = true;
-			int budget = 6;
-			REX::INFO("Inspecting PA frame {:08X} materials:", a_ref->GetFormID());
-			LogFrameMatsOnce(root, budget);
+		static std::unordered_map<RE::TESFormID, RE::TESFormID> s_lastLoggedSwap;
+		const bool logDetail = (s_lastLoggedSwap[a_ref->GetFormID()] != a_swap->GetFormID());
+		if (logDetail) {
+			s_lastLoggedSwap[a_ref->GetFormID()] = a_swap->GetFormID();
+			int b1 = 6;
+			REX::INFO("Applying MSWP {:08X} to {:08X} (entries={}):", a_swap->GetFormID(), a_ref->GetFormID(), a_swap->swapMap.size());
+			LogFrameMats(root, "before", b1);
 		}
 		// Reset any previously swapped paint material back to base PowerArmorFrame.bgsm first so switching between paints ALWAYS matches!
 		if (g.standardSwap && a_swap != g.standardSwap) {
 			ApplyMaterialSwap(root, g.standardSwap);
 		}
 		ApplyMaterialSwap(root, a_swap);
-		REX::INFO("Applied MSWP {:08X} to {:08X}", a_swap->GetFormID(), a_ref->GetFormID());
+		if (logDetail) {
+			int b2 = 6;
+			LogFrameMats(root, "after", b2);
+		}
 	}
 
 	void HookSyncFurnitureVisuals(RE::TESObjectREFR* a_furniture, bool a_force3DUpdate, RE::BGSInventoryItem* a_tempItemToAdd, bool a_hideCore)
