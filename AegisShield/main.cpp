@@ -254,8 +254,7 @@ namespace
 		RE::BGSProjectile* arcProjectile{};        // tight enemy-targeting beam (0x2366 -> ShieldTesla_Beam.nif)
 		RE::BGSProjectile* ambientArcProjectile{}; // wide-splay ambient AoE beam (0x2441 -> ShieldTesla_AmbientBeam.nif)
 		RE::BGSExplosion*  groundSparkExpl{};  // Explosion_PowerArmor_X01_ShieldTesla_HitImpact (0x243F -> ShieldTesla_HitImpact.nif)
-		RE::BGSExplosion*  shieldHitImpact{};  // Explosion_PowerArmor_X01_ShieldTesla_HitImpact (0x243F -> ShieldTesla_HitImpact.nif)
-		RE::BGSExplosion*  hitSparksExpl{};    // Explosion_PowerArmor_X01_ShieldTesla_HitSparks (0x2442 -> ShieldTesla_HitSparks.nif)
+		RE::BGSExplosion*  shieldHitImpact{};  // Explosion_PowerArmor_X01_ShieldTesla_HitImpact (0x243F -> ShieldTesla_HitImpact.nif, includes merged HitSparks)
 		RE::BGSExplosion*  fpRechargeSweep{};  // Explosion_PowerArmor_X01_ShieldTesla_FPSweep (0x2443 -> ShieldTesla_FPRechargeSweep.nif)
 		RE::BGSExplosion* explosion{};
 		RE::TESForm*   xmarker{};
@@ -341,8 +340,7 @@ namespace
 		fx.arcProjectile = Get<RE::BGSProjectile>(0x2366);
 		fx.ambientArcProjectile = Get<RE::BGSProjectile>(0x2441);
 		if (!fx.ambientArcProjectile) fx.ambientArcProjectile = fx.arcProjectile;
-		fx.shieldHitImpact = Get<RE::BGSExplosion>(0x243F);  // Explosion_PowerArmor_X01_ShieldTesla_HitImpact (ShieldTesla_HitImpact.nif)
-		fx.hitSparksExpl = Get<RE::BGSExplosion>(0x2442);    // Explosion_PowerArmor_X01_ShieldTesla_HitSparks (ShieldTesla_HitSparks.nif)
+		fx.shieldHitImpact = Get<RE::BGSExplosion>(0x243F);  // Explosion_PowerArmor_X01_ShieldTesla_HitImpact (disc + core + merged starburst sparks)
 		fx.fpRechargeSweep = Get<RE::BGSExplosion>(0x2443);  // Explosion_PowerArmor_X01_ShieldTesla_FPSweep (ShieldTesla_FPRechargeSweep.nif)
 		fx.groundSparkExpl = fx.shieldHitImpact;             // reuse our own palette-matched NIF for ground/enemy impacts too (no vanilla aqua sparks)
 		if (fx.shieldHitImpact) {
@@ -1404,8 +1402,8 @@ namespace
 		float expireAt{ 0.0f };
 		float uvU{ 0.0f };
 		float uvV{ 0.0f };
+		float sparkRoll{ 0.0f };
 		bool  seen3D{ false };
-		bool  isParticleShower{ false };
 		RE::NiPoint3 sparkDir{ 0.0f, 0.0f, 1.0f };
 	};
 	std::vector<ImpactSpark> g_groundSparks;
@@ -1414,6 +1412,21 @@ namespace
 	{
 		if (!fx.groundSparkExpl || !a_owner) return;
 		const RE::NiPoint3 spawnPos(a_pos.x, a_pos.y, a_pos.z + 8.0f);
+		// Compute physical ricochet reflection direction for the merged 3D starburst sparks inside ShieldTesla_HitImpact.nif
+		const auto op = a_owner->GetPosition();
+		const float dx = a_pos.x - op.x;
+		const float dy = a_pos.y - op.y;
+		const float dz = a_pos.z - (op.z + 105.0f);
+		RE::NiPoint3 rdir(0.0f, 0.0f, 1.0f);
+		if (a_follow) {
+			const float flat = std::sqrt(dx * dx + dy * dy);
+			if (flat > 1.0f) rdir = RE::NiPoint3(-dx, -dy, flat * 0.45f);
+		} else {
+			rdir = RE::NiPoint3(dx, dy, std::max(40.0f, std::fabs(dz)));
+		}
+		const float rlen = std::sqrt(rdir.x * rdir.x + rdir.y * rdir.y + rdir.z * rdir.z);
+		if (rlen > 0.001f) { rdir.x /= rlen; rdir.y /= rlen; rdir.z /= rlen; }
+
 		if (auto* ref = PlaceAtPos(a_owner, fx.groundSparkExpl, spawnPos)) {
 			RE::ObjectRefHandle fh{};
 			RE::NiPoint3 off{};
@@ -1422,33 +1435,12 @@ namespace
 				const auto fp = a_follow->GetPosition();
 				off = RE::NiPoint3(spawnPos.x - fp.x, spawnPos.y - fp.y, spawnPos.z - fp.z);
 			}
-			// Safety timeout 0.8s until 3D attaches; once 3D attaches, runs crisp 0.28s pop-in + fade
-			g_groundSparks.push_back({ ref->GetHandle(), fh, off, t, t + 0.80f, RandF(0.0f, 1.0f), RandF(0.0f, 1.0f), false, false, { 0.0f, 0.0f, 1.0f } });
+			// Single EXPL spawn drives impact disc + core flare + merged 3D starburst sparks in frame-locked sync
+			g_groundSparks.push_back({ ref->GetHandle(), fh, off, t, t + 0.80f, RandF(0.0f, 1.0f), RandF(0.0f, 1.0f), RandF(0.0f, 6.2831853f), false, rdir });
 			REX::DEBUG("impact spawn: ref={:08X} pos=({:.1f},{:.1f},{:.1f}) follow={:08X} dur=0.28s",
 				ref->GetFormID(), spawnPos.x, spawnPos.y, spawnPos.z, a_follow ? a_follow->GetFormID() : 0u);
 		} else {
 			REX::WARN("impact spawn FAILED at ({:.1f},{:.1f},{:.1f})", spawnPos.x, spawnPos.y, spawnPos.z);
-		}
-		// Companion flying electric spark shower (ShieldTesla_HitSparks.nif, oriented along physical ricochet reflection!)
-		if (fx.hitSparksExpl) {
-			const auto op = a_owner->GetPosition();
-			const float dx = a_pos.x - op.x;
-			const float dy = a_pos.y - op.y;
-			const float dz = a_pos.z - (op.z + 105.0f);
-			RE::NiPoint3 rdir(0.0f, 0.0f, 1.0f);
-			if (a_follow) {
-				// Vertical armor/body hit: sparks bounce outward away from the struck torso
-				const float flat = std::sqrt(dx * dx + dy * dy);
-				if (flat > 1.0f) rdir = RE::NiPoint3(-dx, -dy, flat * 0.45f);
-			} else {
-				// Flat ground strike: physical mirror reflection R = I - 2(I.N)N -> forward in XY, upward in +Z
-				rdir = RE::NiPoint3(dx, dy, std::max(40.0f, std::fabs(dz)));
-			}
-			const float rlen = std::sqrt(rdir.x * rdir.x + rdir.y * rdir.y + rdir.z * rdir.z);
-			if (rlen > 0.001f) { rdir.x /= rlen; rdir.y /= rlen; rdir.z /= rlen; }
-			if (auto* sref = PlaceAtPos(a_owner, fx.hitSparksExpl, spawnPos)) {
-				g_groundSparks.push_back({ sref->GetHandle(), {}, {}, t, t + 0.80f, RandF(0.0f, 6.2831853f), 0.0f, false, true, rdir });
-			}
 		}
 	}
 
@@ -1456,14 +1448,14 @@ namespace
 	{
 		static const RE::BSFixedString kHotBust{ "HotBustFlat:0" };
 		static const RE::BSFixedString kHotCore{ "HotBustFlat001:0" };
+		static const RE::BSFixedString kSparksNode{ "HitSparks" };
+		static const RE::BSFixedString kSparksGeo{ "HitSparks:0" };
 		for (auto it = g_groundSparks.begin(); it != g_groundSparks.end();) {
 			auto ref = it->ref.get();
 			if (!ref || t >= it->expireAt) {
 				if (ref) {
 					auto* r3d = ref->Get3D();
-					if (!it->isParticleShower) {
-						REX::DEBUG("impact done: ref={:08X} lived={:.2f}s had3D={}", ref->GetFormID(), t - it->bornAt, r3d != nullptr);
-					}
+					REX::DEBUG("impact done: ref={:08X} lived={:.2f}s had3D={}", ref->GetFormID(), t - it->bornAt, r3d != nullptr);
 					if (r3d) r3d->flags.flags |= 1ull;
 					ref->Disable();
 					ref->SetDelete(true);
@@ -1471,85 +1463,23 @@ namespace
 				it = g_groundSparks.erase(it);
 				continue;
 			}
-			if (it->isParticleShower) {
-				if (auto* r3d = ref->Get3D()) {
-					if (!it->seen3D) {
-						it->seen3D = true;
-						it->bornAt = t;
-						it->expireAt = t + 0.22f;  // snappy 220ms radial HL2 spark starburst
-						static int s_sparkLogs = 0;
-						if (s_sparkLogs < 3) {
-							++s_sparkLogs;
-							REX::INFO("spark 3D ready: ref={:08X} obj={} dir=({:.2f},{:.2f},{:.2f})",
-								ref->GetFormID(), r3d->GetObjectByName(kHotBust) != nullptr, it->sparkDir.x, it->sparkDir.y, it->sparkDir.z);
-						}
-					}
-					const float life = std::max(0.04f, it->expireAt - it->bornAt);
-					const float u = std::clamp((t - it->bornAt) / life, 0.0f, 1.0f);
-					// Orient +Z cone axis along physical ricochet reflection vector it->sparkDir, with random roll it->uvU
-					const auto& uz = it->sparkDir;
-					float ax = 0.0f, ay = 1.0f, az = 0.0f;
-					if (std::fabs(uz.y) > 0.95f) { ax = 1.0f; ay = 0.0f; }
-					float rx = ay * uz.z - az * uz.y;
-					float ry = az * uz.x - ax * uz.z;
-					float rz = ax * uz.y - ay * uz.x;
-					const float rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
-					if (rlen > 0.0001f) { rx /= rlen; ry /= rlen; rz /= rlen; }
-					const float fx = uz.y * rz - uz.z * ry;
-					const float fy = uz.z * rx - uz.x * rz;
-					const float fz = uz.x * ry - uz.y * rx;
-					const float cr = std::cos(it->uvU), sr = std::sin(it->uvU);
-					const float rrx = rx * cr + fx * sr, rry = ry * cr + fy * sr, rrz = rz * cr + fz * sr;
-					const float rfx = -rx * sr + fx * cr, rfy = -ry * sr + fy * cr, rfz = -rz * sr + fz * cr;
-					const RE::NiMatrix3 rot(
-						rrx,  rry,  rrz,  0.0f,
-						rfx,  rfy,  rfz,  0.0f,
-						uz.x, uz.y, uz.z, 0.0f);
-					// Fast radial burst expansion (0.45 -> 1.45) + snappy fade-out
-					const float ease = 1.0f - (1.0f - u) * (1.0f - u);
-					const float scl = 0.45f + 1.00f * ease;
-					const float alpha = (u < 0.25f) ? 1.0f : std::pow(std::clamp((1.0f - u) / 0.75f, 0.0f, 1.0f), 2.0f);
-					r3d->flags.flags &= ~1ull;
-		r3d->fadeAmount = 1.0f;
-					r3d->fadeAmount = 1.0f;
-					r3d->local.rotate = rot;
-					r3d->world.rotate = rot;
-					r3d->SetLocalScale(scl);
-					r3d->SetWorldScale(scl);
-					r3d->worldBound.fRadius = 100.0f;
-					static const RE::BSFixedString kHotBustNode{ "HotBustFlat" };
-					if (auto* sn = r3d->GetObjectByName(kHotBustNode)) {
-						sn->flags.flags &= ~1ull;
-						sn->world.rotate = rot;
-						sn->SetWorldScale(scl);
-						sn->worldBound.fRadius = 100.0f;
-					}
-					if (auto* obj = r3d->GetObjectByName(kHotBust)) {
-						obj->flags.flags &= ~1ull;
-						obj->world.rotate = rot;
-						obj->SetWorldScale(scl);
-						obj->worldBound.fRadius = 100.0f;
-						if (auto* geom = obj->IsGeometry()) {
-							if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-								prop->alpha = alpha;
-							}
-						}
-					}
-				}
-				++it;
-				continue;
-			}
 			if (auto* r3d = ref->Get3D()) {
 				if (!it->seen3D) {
 					it->seen3D = true;
 					it->bornAt = t;
 					it->expireAt = t + 0.28f;
+					static int s_sparkLogs = 0;
+					if (s_sparkLogs < 3) {
+						++s_sparkLogs;
+						REX::INFO("impact 3D ready: ref={:08X} sparksNode={} sparksGeo={}",
+							ref->GetFormID(), r3d->GetObjectByName(kSparksNode) != nullptr, r3d->GetObjectByName(kSparksGeo) != nullptr);
+					}
 				}
 				const float life = std::max(0.05f, it->expireAt - it->bornAt);
 				const float age = std::max(0.0f, t - it->bornAt);
 				const float u = std::clamp(age / life, 0.0f, 1.0f);
 				// Instant pop-in (0.30 -> 0.44 in first 16% = ~25ms) + snappy quadratic alpha fade-out
-				const float scl = (0.30f + 0.14f * std::min(1.0f, u * 6.0f)) * cfg.boltScale;
+				const float scl = std::max(0.05f, (0.30f + 0.14f * std::min(1.0f, u * 6.0f)) * cfg.boltScale);
 				const float baseFade = (u < 0.20f) ? 1.0f : std::pow(std::clamp((1.0f - u) / 0.80f, 0.0f, 1.0f), 2.0f);
 				// High-voltage electric blink/strobe (~32 Hz stepped flicker + rapid erratic UV arc jumps)
 				const int step = static_cast<int>(age * 32.0f);
@@ -1576,6 +1506,50 @@ namespace
 				};
 				applyLayer(kHotBust, true, elecFade);
 				applyLayer(kHotCore, false, coreFade);
+
+				// Merged 3D HL2 starburst sparks (HitSparks -> HitSparks:0) oriented along ricochet direction
+				const float su = std::clamp(age / 0.22f, 0.0f, 1.0f);
+				const float sEase = 1.0f - (1.0f - su) * (1.0f - su);
+				const float sWorldScl = 0.45f + 1.00f * sEase;
+				const float sLocalScl = sWorldScl / scl;
+				const float sAlpha = (su < 0.25f) ? 1.0f : std::pow(std::clamp((1.0f - su) / 0.75f, 0.0f, 1.0f), 2.0f);
+				const auto& uz = it->sparkDir;
+				float ax = 0.0f, ay = 1.0f, az = 0.0f;
+				if (std::fabs(uz.y) > 0.95f) { ax = 1.0f; ay = 0.0f; }
+				float rx = ay * uz.z - az * uz.y;
+				float ry = az * uz.x - ax * uz.z;
+				float rz = ax * uz.y - ay * uz.x;
+				const float rlen2 = std::sqrt(rx * rx + ry * ry + rz * rz);
+				if (rlen2 > 0.0001f) { rx /= rlen2; ry /= rlen2; rz /= rlen2; }
+				const float fx2 = uz.y * rz - uz.z * ry;
+				const float fy2 = uz.z * rx - uz.x * rz;
+				const float fz2 = uz.x * ry - uz.y * rx;
+				const float cr = std::cos(it->sparkRoll), sr = std::sin(it->sparkRoll);
+				const float rrx = rx * cr + fx2 * sr, rry = ry * cr + fy2 * sr, rrz = rz * cr + fz2 * sr;
+				const float rfx = -rx * sr + fx2 * cr, rfy = -ry * sr + fy2 * cr, rfz = -rz * sr + fz2 * cr;
+				const RE::NiMatrix3 srot(
+					rrx,  rry,  rrz,  0.0f,
+					rfx,  rfy,  rfz,  0.0f,
+					uz.x, uz.y, uz.z, 0.0f);
+				if (auto* sn = r3d->GetObjectByName(kSparksNode)) {
+					sn->flags.flags &= ~1ull;
+					sn->local.rotate = srot;
+					sn->world.rotate = srot;
+					sn->SetLocalScale(sLocalScl);
+					sn->SetWorldScale(sWorldScl);
+					sn->worldBound.fRadius = 100.0f;
+				}
+				if (auto* sg = r3d->GetObjectByName(kSparksGeo)) {
+					sg->flags.flags &= ~1ull;
+					sg->world.rotate = srot;
+					sg->SetWorldScale(sWorldScl);
+					sg->worldBound.fRadius = 100.0f;
+					if (auto* geom = sg->IsGeometry()) {
+						if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
+							prop->alpha = sAlpha;
+						}
+					}
+				}
 				if (auto fref = it->follow.get()) {
 					const auto fp = fref->GetPosition();
 					const RE::NiPoint3 p(fp.x + it->offset.x, fp.y + it->offset.y, fp.z + it->offset.z);
