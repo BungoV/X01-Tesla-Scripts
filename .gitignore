@@ -1,0 +1,11 @@
+build/
+.xmake/
+.vs/
+.vscode/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.pch
+*.log
