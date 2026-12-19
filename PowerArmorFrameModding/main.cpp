@@ -177,36 +177,56 @@ namespace
 	using SyncFurn_t = void (*)(RE::TESObjectREFR*, bool, RE::BGSInventoryItem*, bool);
 	SyncFurn_t g_origSyncFurn{ nullptr };
 
-	std::atomic<std::uint64_t> g_syncPaintSeq{ 0 };
+	std::mutex                                          g_syncSeqLock;
+	std::unordered_map<RE::TESFormID, std::uint64_t>    g_syncPaintSeq;
+
+	void ApplyFrameSwapPair(RE::TESObjectREFR* a_ref, RE::BGSMaterialSwap* a_swap)
+	{
+		if (!a_ref || !a_swap) return;
+		auto* root = a_ref->Get3D();
+		if (!root) return;
+		// Reset any previously swapped paint material back to base PowerArmorFrame.bgsm first so switching between paints ALWAYS matches!
+		if (g.standardSwap && a_swap != g.standardSwap) {
+			ApplyMaterialSwap(root, g.standardSwap);
+		}
+		ApplyMaterialSwap(root, a_swap);
+		REX::INFO("Applied MSWP {:08X} to {:08X}", a_swap->GetFormID(), a_ref->GetFormID());
+	}
 
 	void HookSyncFurnitureVisuals(RE::TESObjectREFR* a_furniture, bool a_force3DUpdate, RE::BGSInventoryItem* a_tempItemToAdd, bool a_hideCore)
 	{
 		g_origSyncFurn(a_furniture, a_force3DUpdate, a_tempItemToAdd, a_hideCore);
 		if (!g_ready || !a_furniture || !g.piece) return;
-		// Resolve the MSWP now (while a_tempItemToAdd is valid on the stack), then apply on the main game task queue
-		// both immediately (next frame) and after 250ms so async Load3D rebuilds in PowerArmorModMenu update live!
-		// Sequence counter ensures scrolling rapidly across paints never lets an older delayed task overwrite a newer paint.
 		auto* swap = FramePaintSwap(a_furniture, a_tempItemToAdd);
+		const auto fid = a_furniture->GetFormID();
 		REX::INFO("SyncFurn: ref={:08X} force={} temp={} swap={:08X}",
-			a_furniture->GetFormID(), a_force3DUpdate, a_tempItemToAdd != nullptr, swap ? swap->GetFormID() : 0u);
+			fid, a_force3DUpdate, a_tempItemToAdd != nullptr, swap ? swap->GetFormID() : 0u);
 		if (!swap) return;
 		const auto handle = a_furniture->GetHandle();
 		const auto gen = g_loadGen;
-		const auto seq = ++g_syncPaintSeq;
-		auto applyNow = [handle, swap, gen, seq]() {
-			if (!g_ready || g_loadGen != gen || g_syncPaintSeq.load(std::memory_order_relaxed) != seq) return;
+		std::uint64_t seq = 0;
+		{
+			std::scoped_lock l{ g_syncSeqLock };
+			seq = ++g_syncPaintSeq[fid];
+		}
+		auto isLatest = [fid, gen, seq]() {
+			if (!g_ready || g_loadGen != gen) return false;
+			std::scoped_lock l{ g_syncSeqLock };
+			auto it = g_syncPaintSeq.find(fid);
+			return it != g_syncPaintSeq.end() && it->second == seq;
+		};
+		auto applyNow = [handle, swap, isLatest]() {
+			if (!isLatest()) return;
 			if (auto ref = handle.get()) {
-				if (auto* root = ref->Get3D()) {
-					ApplyMaterialSwap(root, swap);
-				}
+				ApplyFrameSwapPair(ref.get(), swap);
 			}
 		};
 		if (auto* tasks = F4SE::GetTaskInterface()) {
 			tasks->AddTask(applyNow);
 		}
-		std::thread([applyNow, seq]() {
+		std::thread([applyNow, isLatest]() {
 			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			if (g_syncPaintSeq.load(std::memory_order_relaxed) != seq) return;
+			if (!isLatest()) return;
 			if (auto* tasks = F4SE::GetTaskInterface()) {
 				tasks->AddTask(applyNow);
 			}
@@ -989,14 +1009,27 @@ namespace
 			if (r) g.frameRules[r->GetFormID()] = a_m;
 			return r != nullptr;
 		});
-		// Build a runtime identity BGSMaterialSwap so switching back to Standard paint restores PowerArmorFrame.bgsm.
+		// Build a runtime reset BGSMaterialSwap mapping EVERY paint's replacement BGSM back to base PowerArmorFrame.bgsm
+		// (plus identity base -> base), so switching between any two paints or back to Standard ALWAYS matches & swaps cleanly!
 		auto factories = RE::IFormFactory::GetFormFactories();
 		if (auto* factory = factories[std::to_underlying(RE::ENUM_FORM_ID::kMSWP)]) {
 			if (auto* form = factory->DoCreate()) {
 				if (auto* swap = form->As<RE::BGSMaterialSwap>()) {
 					const RE::BSFixedString baseMat{ "actors\\PowerArmor\\Frame\\PowerArmorFrame.bgsm" };
+					const RE::BSFixedString baseHands{ "actors\\PowerArmor\\Frame\\PowerArmor_Frame_Hands.bgsm" };
 					swap->swapMap.emplace(baseMat, RE::BGSMaterialSwap::Entry{ baseMat, -1.0f });
+					swap->swapMap.emplace(baseHands, RE::BGSMaterialSwap::Entry{ baseHands, -1.0f });
+					for (auto* mod : g.paints) {
+						if (auto* ms = SwapOfMod(mod)) {
+							for (auto& [orig, entry] : ms->swapMap) {
+								if (!entry.swapMaterial.empty() && !orig.empty()) {
+									swap->swapMap.emplace(entry.swapMaterial, RE::BGSMaterialSwap::Entry{ orig, -1.0f });
+								}
+							}
+						}
+					}
 					g.standardSwap = swap;
+					REX::INFO("built frame reset MSWP ({} material entries)", swap->swapMap.size());
 				}
 			}
 		}
