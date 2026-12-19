@@ -395,8 +395,8 @@ namespace
 			if (mgef && vfx) fx.glows.push_back({ mgef, vfx, g.wait });
 		}
 		const struct { RE::TESFormID rfct; const char* node; float wait; } frameSlots[] = {
-			{ 0x2375, "X01_Torso_NoUpgrade:0", 0.00f },  // plain X-01 torso fan
-			{ 0x2378, "X01_Torso_Tesla:0",     0.00f },  // Tesla torso (fan + Tesla lights/FX)
+			{ 0x2375, "X01_Torso_NoUpgrade:0",      0.00f },  // plain X-01 torso fan
+			{ 0x2378, "X01_Torso_Tesla_GlowBlue:0", 0.00f },  // Tesla torso ONLY (X01_Torso.nif also has X01_Torso_Tesla:0!)
 			{ 0x237B, "X01_LegLeft_Tesla:0",   0.06f },  // Tesla left leg lights/FX
 			{ 0x237C, "X01_LegRight_Tesla:0",  0.12f },  // Tesla right leg lights/FX
 			{ 0x2379, "X01_ArmLeft_Tesla:0",   0.18f },  // Tesla left arm lights/FX
@@ -1763,7 +1763,16 @@ namespace
 		if (auto* obj = r3d->GetObjectByName(kFlashGeo)) {
 			if (auto* geom = obj->IsGeometry()) {
 				if (auto* prop = static_cast<RE::BSShaderProperty*>(geom->properties[1].get())) {
-					prop->alpha = 0.55f * (1.0f - u) * (1.0f - u);
+					// Smooth fast fade-in (0..0.18s), then snappy fade-out (0.18..0.75s) so it feels like a crisp recharge surge
+					float vigA = 0.0f;
+					if (u < 0.12f) {
+						const float k = u / 0.12f;
+						vigA = 0.55f * k * k;
+					} else if (u < 0.50f) {
+						const float k = (u - 0.12f) / 0.38f;
+						vigA = 0.55f * (1.0f - k) * (1.0f - k);
+					}
+					prop->alpha = vigA;
 				}
 			}
 		}

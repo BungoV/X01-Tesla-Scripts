@@ -180,11 +180,50 @@ namespace
 	std::mutex                                          g_syncSeqLock;
 	std::unordered_map<RE::TESFormID, std::uint64_t>    g_syncPaintSeq;
 
+	void SetRefMaterialSwap(RE::TESObjectREFR* a_ref, RE::BGSMaterialSwap* a_swap)
+	{
+		if (!a_ref || !a_ref->extraList) return;
+		if (auto* ex = a_ref->extraList->GetByType<RE::ExtraMaterialSwap>()) {
+			ex->swap = a_swap;
+		} else if (a_swap) {
+			if (auto* created = new RE::ExtraMaterialSwap()) {
+				created->swap = a_swap;
+				a_ref->extraList->AddExtra(created);
+			}
+		}
+	}
+
+	void LogFrameMatsOnce(RE::NiAVObject* a_obj, int& a_budget)
+	{
+		if (!a_obj || a_budget <= 0) return;
+		if (auto* geom = a_obj->IsGeometry()) {
+			if (auto* prop = geom->properties[1].get()) {
+				const char* nm = prop->name.c_str();
+				if (nm && *nm && (std::strstr(nm, "Frame") || std::strstr(nm, "frame") || std::strstr(nm, "PA"))) {
+					REX::INFO("  frame geom='{}' mat='{}'", a_obj->name.c_str(), nm);
+					--a_budget;
+				}
+			}
+		}
+		if (auto* node = a_obj->IsNode()) {
+			for (auto& ch : node->children) {
+				if (ch) LogFrameMatsOnce(ch.get(), a_budget);
+			}
+		}
+	}
+
 	void ApplyFrameSwapPair(RE::TESObjectREFR* a_ref, RE::BGSMaterialSwap* a_swap)
 	{
 		if (!a_ref || !a_swap) return;
 		auto* root = a_ref->Get3D();
 		if (!root) return;
+		static bool s_loggedMats = false;
+		if (!s_loggedMats) {
+			s_loggedMats = true;
+			int budget = 6;
+			REX::INFO("Inspecting PA frame {:08X} materials:", a_ref->GetFormID());
+			LogFrameMatsOnce(root, budget);
+		}
 		// Reset any previously swapped paint material back to base PowerArmorFrame.bgsm first so switching between paints ALWAYS matches!
 		if (g.standardSwap && a_swap != g.standardSwap) {
 			ApplyMaterialSwap(root, g.standardSwap);
@@ -195,9 +234,13 @@ namespace
 
 	void HookSyncFurnitureVisuals(RE::TESObjectREFR* a_furniture, bool a_force3DUpdate, RE::BGSInventoryItem* a_tempItemToAdd, bool a_hideCore)
 	{
+		RE::BGSMaterialSwap* preSwap = (g_ready && a_furniture && g.piece) ? FramePaintSwap(a_furniture, a_tempItemToAdd) : nullptr;
+		if (preSwap) {
+			SetRefMaterialSwap(a_furniture, preSwap);
+		}
 		g_origSyncFurn(a_furniture, a_force3DUpdate, a_tempItemToAdd, a_hideCore);
 		if (!g_ready || !a_furniture || !g.piece) return;
-		auto* swap = FramePaintSwap(a_furniture, a_tempItemToAdd);
+		auto* swap = preSwap ? preSwap : FramePaintSwap(a_furniture, a_tempItemToAdd);
 		const auto fid = a_furniture->GetFormID();
 		REX::INFO("SyncFurn: ref={:08X} force={} temp={} swap={:08X}",
 			fid, a_force3DUpdate, a_tempItemToAdd != nullptr, swap ? swap->GetFormID() : 0u);
