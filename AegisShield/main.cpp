@@ -1409,19 +1409,39 @@ namespace
 	std::vector<ImpactSpark> g_groundSparks;
 
 	// Havok physics raycast (same LOS engine path as vanilla projectiles) -> exact hit position & surface normal N
+	// Starts 28 units outside the pauldron and rejects any hit on the wearer's own 3D or within 65 units of the wearer's PA cylinder!
 	bool RaycastSurface(RE::Actor* a_actor, const RE::NiPoint3& a_start, const RE::NiPoint3& a_end,
 		RE::NiPoint3& a_outPos, RE::NiPoint3& a_outNormal)
 	{
 		if (!a_actor || !fx.ambientArcProjectile) return false;
+		const float dx = a_end.x - a_start.x, dy = a_end.y - a_start.y, dz = a_end.z - a_start.z;
+		const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+		if (len < 40.0f) return false;
+		const float push = 28.0f / len;
+		const RE::NiPoint3 rayStart(a_start.x + dx * push, a_start.y + dy * push, a_start.z + dz * push);
 		RE::bhkPickData pick;
-		pick.SetStartEnd(a_start, a_end);
+		pick.SetStartEnd(rayStart, a_end);
 		RE::CombatUtilities::CalculateProjectileLOS(a_actor, fx.ambientArcProjectile, pick);
 		if (!pick.HasHit()) return false;
 		const float frac = std::clamp(pick.GetHitFraction(), 0.0f, 1.0f);
-		a_outPos = RE::NiPoint3(
-			a_start.x + (a_end.x - a_start.x) * frac,
-			a_start.y + (a_end.y - a_start.y) * frac,
-			a_start.z + (a_end.z - a_start.z) * frac);
+		const RE::NiPoint3 hp(
+			rayStart.x + (a_end.x - rayStart.x) * frac,
+			rayStart.y + (a_end.y - rayStart.y) * frac,
+			rayStart.z + (a_end.z - rayStart.z) * frac);
+		// Strictly forbid hitting the wearer's own Power Armor (within 65 units XY of wearer center or wearer's own 3D)
+		const auto ap = a_actor->GetPosition();
+		const float hdx = hp.x - ap.x, hdy = hp.y - ap.y;
+		if (hdx * hdx + hdy * hdy < 65.0f * 65.0f && hp.z > ap.z + 5.0f && hp.z < ap.z + 165.0f) {
+			return false;
+		}
+		if (auto* hitObj = pick.GetNiAVObject()) {
+			if (auto* actor3D = a_actor->Get3D()) {
+				for (auto* cur = hitObj; cur; cur = cur->parent) {
+					if (cur == actor3D) return false;
+				}
+			}
+		}
+		a_outPos = hp;
 		float nx = pick.result.normal.x;
 		float ny = pick.result.normal.y;
 		float nz = pick.result.normal.z;
@@ -1432,8 +1452,7 @@ namespace
 			nx = 0.0f; ny = 0.0f; nz = 1.0f;
 		}
 		// Ensure normal faces back toward incoming bolt ray (prevents inverted normals on thin/double-sided walls)
-		const float ix = a_end.x - a_start.x, iy = a_end.y - a_start.y, iz = a_end.z - a_start.z;
-		if (ix * nx + iy * ny + iz * nz > 0.0f) {
+		if (dx * nx + dy * ny + dz * nz > 0.0f) {
 			nx = -nx; ny = -ny; nz = -nz;
 		}
 		a_outNormal = RE::NiPoint3(nx, ny, nz);
@@ -1559,7 +1578,7 @@ namespace
 				// Merged 3D HL2 starburst sparks (HitSparks -> HitSparks:0) oriented along ricochet direction
 				const float su = std::clamp(age / 0.14f, 0.0f, 1.0f);
 				const float sEase = 1.0f - (1.0f - su) * (1.0f - su);
-				const float sWorldScl = 0.35f + 2.10f * sEase;
+				const float sWorldScl = 0.18f + 0.68f * sEase;
 				const float sLocalScl = sWorldScl / scl;
 				const float sAlpha = (su < 0.22f) ? 1.0f : std::pow(std::clamp((1.0f - su) / 0.78f, 0.0f, 1.0f), 2.0f);
 				const auto& uz = it->sparkDir;
@@ -1681,23 +1700,21 @@ namespace
 			g_fpSweep.seen3D = true;
 			g_fpSweep.bornAt = t;
 			g_fpSweep.expireAt = t + 1.50f;
-			// Reparent straight into PowerArmorGeometry's 1st-person UI 3D scene (flush with PADashPipboyScreen / PADashDials01)
-			if (auto* paGeom = RE::PowerArmorGeometry::GetSingleton()) {
-				RE::NiNode* paParent = (paGeom->paDashDials && paGeom->paDashDials->parent)
-					? paGeom->paDashDials->parent
-					: (paGeom->pipboyPAGlass ? paGeom->pipboyPAGlass->parent : nullptr);
-				if (paParent) {
-					g_fpSweep.attached3D.reset(r3d);
-					if (r3d->parent) r3d->parent->DetachChild(r3d);
-					r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
-					r3d->local.rotate.MakeIdentity();
-					r3d->SetLocalScale(1.0f);
-					paParent->AttachChild(r3d, true);
-					g_fpSweep.inHUD = true;
-				}
+			// Reparent straight onto PowerArmorGeometry::paDashDials (PADashDials01 root node — exact same parent as our FusionSkope PA HUD preview!)
+			auto* paGeom = RE::PowerArmorGeometry::GetSingleton();
+			RE::NiNode* paRoot = paGeom ? (paGeom->paDashDials ? paGeom->paDashDials.get() : paGeom->pipboyPAGlass.get()) : nullptr;
+			if (paRoot) {
+				g_fpSweep.attached3D.reset(r3d);
+				if (r3d->parent) r3d->parent->DetachChild(r3d);
+				r3d->local.translate = RE::NiPoint3(0.0f, 0.0f, 0.0f);
+				r3d->local.rotate.MakeIdentity();
+				r3d->SetLocalScale(1.0f);
+				paRoot->AttachChild(r3d, true);
+				g_fpSweep.inHUD = true;
 			}
-			REX::INFO("FP sweep 3D ready: inHUD={} sn={} sg={} glow={} fg={}",
-				g_fpSweep.inHUD,
+			REX::INFO("FP sweep 3D ready: inHUD={} paGeom={} dials={} dialsParent={} sn={} sg={} glow={} fg={}",
+				g_fpSweep.inHUD, paGeom != nullptr, paGeom && paGeom->paDashDials != nullptr,
+				paGeom && paGeom->paDashDials && paGeom->paDashDials->parent != nullptr,
 				r3d->GetObjectByName(kSweepNode) != nullptr, r3d->GetObjectByName(kSweepGeo) != nullptr,
 				r3d->GetObjectByName(kGlowGeo) != nullptr, r3d->GetObjectByName(kFlashGeo) != nullptr);
 		}
