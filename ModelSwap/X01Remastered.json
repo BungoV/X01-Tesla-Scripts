@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "debugLog": false,
+  "rules": [
+    {
+      "name": "X01_Legacy_Fallback",
+      "when": "missingKeyword",
+      "keyword": "Keyword_PowerArmor_X01_Remastered",
+      "priority": 0,
+      "swaps": [
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Torso.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Torso.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Helmet.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Helmet.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_ArmLeft.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_ArmLeft.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_ArmRight.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_ArmRight.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_LegLeft.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_LegLeft.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_LegRight.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_LegRight.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Torso_NoUpgrade.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Torso_NoUpgrade.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_ArmLeft_NoUpgrade.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_ArmLeft_NoUpgrade.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_ArmRight_NoUpgrade.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_ArmRight_NoUpgrade.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Torso_GO.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Torso_GO.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Helmet_GO.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Helmet_GO.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Arms_GO.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Arms_GO.nif"
+        },
+        {
+          "from": "Actors\\PowerArmor\\X01\\X01_Legs_GO.nif",
+          "to": "Actors\\PowerArmor\\X01\\X01Legacy_Legs_GO.nif"
+        }
+      ]
+    }
+  ]
+}
