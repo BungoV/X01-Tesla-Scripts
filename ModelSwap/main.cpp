@@ -125,6 +125,9 @@ namespace
 		std::vector<std::string>           pluginFilterLower;
 		std::unordered_set<RE::TESFormID>  formFilter;
 		std::unordered_set<std::string>    formTypeFilterUpper;
+		bool                               hasPluginFilter{ false };
+		bool                               hasFormFilter{ false };
+		bool                               hasFormTypeFilter{ false };
 		std::vector<SwapDef>               swaps;
 	};
 
@@ -141,6 +144,7 @@ namespace
 	};
 
 	std::atomic<bool>                                                g_ready{ false };
+	bool                                                             g_hasAnyExplicitFirstPerson{ false };
 	std::vector<std::unique_ptr<CompiledRule>>                       g_rules;
 	std::unordered_map<const RE::TESModel*, std::vector<BoundSwap>>  g_boundTable;
 	std::vector<VptrHookEntry>                                       g_vptrOriginals;
@@ -485,16 +489,42 @@ namespace
 		if (!a_dh || a_ref.plugin.empty()) {
 			return 0;
 		}
-		return a_dh->LookupFormID(a_ref.localID, a_ref.plugin);
+		const auto* file = a_dh->LookupModByName(a_ref.plugin);
+		if (!file || !file->IsActive()) {
+			return 0;
+		}
+		if (file->IsLight()) {
+			if (a_ref.localID > 0x00000FFFu) {
+				REX::WARN(
+					"[recx] form ref '{}|0x{:08X}' exceeds light-plugin local ID range (0x000..0xFFF)",
+					a_ref.plugin,
+					a_ref.localID);
+				return 0;
+			}
+			return (static_cast<RE::TESFormID>(0xFEu) << 24) |
+				   (static_cast<RE::TESFormID>(file->GetSmallFileCompileIndex()) << 12) |
+				   (a_ref.localID & 0x00000FFFu);
+		}
+		if (a_ref.localID > 0x00FFFFFFu) {
+			REX::WARN(
+				"[recx] form ref '{}|0x{:08X}' exceeds full-plugin local ID range (0x000000..0xFFFFFF)",
+				a_ref.plugin,
+				a_ref.localID);
+			return 0;
+		}
+		return (static_cast<RE::TESFormID>(file->GetCompileIndex()) << 24) |
+			   (a_ref.localID & 0x00FFFFFFu);
 	}
 
 	template <class T>
 	T* ResolveRecxForm(RE::TESDataHandler* a_dh, const RecxFormRef& a_ref)
 	{
-		if (!a_dh || a_ref.plugin.empty()) {
+		const auto fid = ResolveRecxFormID(a_dh, a_ref);
+		if (fid == 0) {
 			return nullptr;
 		}
-		return a_dh->LookupForm<T>(a_ref.localID, a_ref.plugin);
+		auto* form = RE::TESForm::GetFormByID(fid);
+		return (form && form->Is(T::FORM_ID)) ? form->As<T>() : nullptr;
 	}
 
 	bool MatchesPluginFilter(const RE::TESForm* a_form, const std::vector<std::string>& a_pluginsLower)
@@ -799,6 +829,24 @@ namespace
 		bool);
 	LoadAndAttach3D_t g_origLoadAndAttach3D{ nullptr };
 
+	void InheritContextForExtra(
+		const RE::BGSObjectInstanceExtra* a_self,
+		const RE::TBO_InstanceData*&      a_inst,
+		const RE::TESBoundObject*&        a_baseForm) noexcept
+	{
+		if (g_tlsCtxDepth > 0 && a_self) {
+			const auto& outer = g_tlsCtxStack[g_tlsCtxDepth - 1];
+			if (outer.extra == a_self) {
+				if (!a_inst) {
+					a_inst = outer.inst;
+				}
+				if (!a_baseForm) {
+					a_baseForm = outer.baseForm;
+				}
+			}
+		}
+	}
+
 	std::uint32_t HookLoadAndAttach3D(
 		const RE::BGSObjectInstanceExtra* a_self,
 		RE::NiNode*                       a_parent,
@@ -810,7 +858,21 @@ namespace
 		bool                              a_forceHiResLOD)
 	{
 		g_stats.ctxLoadAttach.fetch_add(1, std::memory_order_relaxed);
-		ScopedContext ctx{ a_self, a_overrideInstanceData, nullptr, "LoadAndAttach3D" };
+		const RE::TBO_InstanceData* inst = a_overrideInstanceData;
+		const RE::TESBoundObject*   baseForm = nullptr;
+		InheritContextForExtra(a_self, inst, baseForm);
+		if ((!inst || !baseForm) && a_self && a_ownerRef && a_ownerRef->extraList &&
+			a_ownerRef->extraList->GetByType<RE::BGSObjectInstanceExtra>() == a_self) {
+			if (!baseForm) {
+				baseForm = a_ownerRef->GetObjectReference();
+			}
+			if (!inst) {
+				if (const auto* exInst = a_ownerRef->extraList->GetByType<RE::ExtraInstanceData>()) {
+					inst = exInst->data.get();
+				}
+			}
+		}
+		ScopedContext ctx{ a_self, inst, baseForm, "LoadAndAttach3D" };
 		return g_origLoadAndAttach3D(
 			a_self,
 			a_parent,
@@ -829,7 +891,10 @@ namespace
 	std::uint32_t HookQueue3D_1(const RE::BGSObjectInstanceExtra* a_self, void* a_arg2, void* a_arg3, bool a_arg4)
 	{
 		g_stats.ctxQueue1.fetch_add(1, std::memory_order_relaxed);
-		ScopedContext ctx{ a_self, nullptr, nullptr, "Queue3D_1" };
+		const RE::TBO_InstanceData* inst = nullptr;
+		const RE::TESBoundObject*   baseForm = nullptr;
+		InheritContextForExtra(a_self, inst, baseForm);
+		ScopedContext ctx{ a_self, inst, baseForm, "Queue3D_1" };
 		return g_origQueue3D_1(a_self, a_arg2, a_arg3, a_arg4);
 	}
 
@@ -840,7 +905,10 @@ namespace
 	std::uint32_t HookQueue3D_2(const RE::BGSObjectInstanceExtra* a_self, const void* a_arg2)
 	{
 		g_stats.ctxQueue2.fetch_add(1, std::memory_order_relaxed);
-		ScopedContext ctx{ a_self, nullptr, nullptr, "Queue3D_2" };
+		const RE::TBO_InstanceData* inst = nullptr;
+		const RE::TESBoundObject*   baseForm = nullptr;
+		InheritContextForExtra(a_self, inst, baseForm);
+		ScopedContext ctx{ a_self, inst, baseForm, "Queue3D_2" };
 		return g_origQueue3D_2(a_self, a_arg2);
 	}
 
@@ -851,7 +919,10 @@ namespace
 	std::uint32_t HookQueue3D_3(const RE::BGSObjectInstanceExtra* a_self, void* a_arg2, void* a_arg3, bool a_arg4)
 	{
 		g_stats.ctxQueue3.fetch_add(1, std::memory_order_relaxed);
-		ScopedContext ctx{ a_self, nullptr, nullptr, "Queue3D_3" };
+		const RE::TBO_InstanceData* inst = nullptr;
+		const RE::TESBoundObject*   baseForm = nullptr;
+		InheritContextForExtra(a_self, inst, baseForm);
+		ScopedContext ctx{ a_self, inst, baseForm, "Queue3D_3" };
 		return g_origQueue3D_3(a_self, a_arg2, a_arg3, a_arg4);
 	}
 
@@ -862,7 +933,7 @@ namespace
 	bool HookGetModelFileName(const Mod* a_self, bool a_firstPerson, char* a_outBuf, std::uint32_t a_bufSize)
 	{
 		ScopedFirstPerson fp{ a_firstPerson };
-		if (a_firstPerson && a_self && a_outBuf && a_bufSize > 0) {
+		if (a_firstPerson && g_hasAnyExplicitFirstPerson && a_self && a_outBuf && a_bufSize > 0) {
 			bool trig = false;
 			if (const auto* bound = SelectSwap(static_cast<const RE::TESModel*>(a_self), true, trig)) {
 				if (bound->swap->hasExplicitFirstPerson &&
@@ -1142,6 +1213,7 @@ namespace
 				REX::WARN("[recx] {} {}: base '{}' not-part ({})", a_relFile, a_at, rawName, refusal);
 				continue;
 			}
+			WarnDuplicateKeys(doc, found->filename().string(), "");
 			const auto* partVal = doc.FindCI("part");
 			if (!partVal || !partVal->IsObject()) {
 				REX::WARN("[recx] {} {}: base '{}' not-part", a_relFile, a_at, rawName);
@@ -1176,6 +1248,9 @@ namespace
 		std::vector<std::string>            pluginsLower;
 		std::vector<RecxFormRef>            forms;
 		std::unordered_set<std::string>     formTypesUpper;
+		bool                                hasPluginFilter{ false };
+		bool                                hasFormFilter{ false };
+		bool                                hasFormTypeFilter{ false };
 		bool                                debugLog{ false };
 	};
 
@@ -1313,6 +1388,7 @@ namespace
 					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
 					continue;
 				}
+				out.hasPluginFilter = true;
 				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
 					const auto& pv = v.AsArray()[i];
 					if (!pv.IsString() || !IsValidPluginFilename(pv.AsString())) {
@@ -1326,6 +1402,7 @@ namespace
 					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
 					continue;
 				}
+				out.hasFormFilter = true;
 				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
 					const auto& fv = v.AsArray()[i];
 					RecxFormRef ref;
@@ -1340,6 +1417,7 @@ namespace
 					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
 					continue;
 				}
+				out.hasFormTypeFilter = true;
 				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
 					const auto& ftv = v.AsArray()[i];
 					if (!ftv.IsString()) {
@@ -1495,18 +1573,21 @@ namespace
 		});
 
 		const auto& winner = a_claims[0];
-		for (std::size_t i = 1; i < a_claims.size(); ++i) {
-			const auto& loser = a_claims[i];
-			if (json_min::EqualFoldASCII(winner.provider, loser.provider)) {
+		std::unordered_map<std::string, const BlockClaim<T>*> firstByProvider;
+		for (std::size_t i = 0; i < a_claims.size(); ++i) {
+			const auto& claim = a_claims[i];
+			const auto  provKey = ToLowerASCII(claim.provider);
+			const auto [it, inserted] = firstByProvider.emplace(provKey, &claim);
+			if (!inserted) {
 				REX::WARN(
 					"[recx] CONFLICT ModelSwaps '{}' block {}: {}#{} wins over {}#{}",
 					a_recordId,
 					a_blockName,
-					winner.relPath,
-					winner.entryIndex,
-					loser.relPath,
-					loser.entryIndex);
-			} else {
+					it->second->relPath,
+					it->second->entryIndex,
+					claim.relPath,
+					claim.entryIndex);
+			} else if (i > 0) {
 				REX::INFO(
 					"[recx] ModelSwaps '{}' block {}: {}#{} ({}) wins over {}#{} ({})",
 					a_recordId,
@@ -1514,9 +1595,9 @@ namespace
 					winner.relPath,
 					winner.entryIndex,
 					winner.provider,
-					loser.relPath,
-					loser.entryIndex,
-					loser.provider);
+					claim.relPath,
+					claim.entryIndex,
+					claim.provider);
 			}
 		}
 		return &winner;
@@ -1647,6 +1728,7 @@ namespace
 
 		std::unordered_map<std::string, ResolvedOwnRecord> ownRecords;
 		std::uint32_t                                      filesScanned = 0;
+		std::uint32_t                                      partFilesSkipped = 0;
 		std::uint32_t                                      filesRefused = 0;
 		std::uint32_t                                      entriesRefused = 0;
 
@@ -1705,6 +1787,7 @@ namespace
 
 				const auto* entriesPair = doc.FindEntryCI("entries");
 				if (!entriesPair && doc.FindCI("part") != nullptr) {
+					++partFilesSkipped;
 					continue;  // 1.8 part file (read only through an entry's `base`)
 				}
 				if (!entriesPair || !entriesPair->second.IsArray()) {
@@ -1780,8 +1863,9 @@ namespace
 		}
 
 		REX::INFO(
-			"[recx] ModelSwaps: {} file(s) scanned ({} refused, {} entries refused), {} record(s)",
+			"[recx] ModelSwaps: {} file(s) scanned ({} part, {} refused, {} entries refused), {} record(s)",
 			filesScanned,
+			partFilesSkipped,
 			filesRefused,
 			entriesRefused,
 			ownRecords.size());
@@ -1798,9 +1882,10 @@ namespace
 			auto&       rec = ownRecords[foldedId];
 			const auto* winCond = PickWinningClaim(rec.condClaims, rec.id, "condition");
 			const auto* winSwaps = PickWinningClaim(rec.swapClaims, rec.id, "swaps");
+			const std::string canonicalId = winCond ? winCond->recordId : (winSwaps ? winSwaps->recordId : rec.id);
 
 			if (!winSwaps) {
-				REX::WARN("[recx] ModelSwaps '{}': no valid 'swaps' block - skipped", rec.id);
+				REX::WARN("[recx] ModelSwaps '{}': no valid 'swaps' block - skipped", canonicalId);
 				continue;
 			}
 
@@ -1811,14 +1896,14 @@ namespace
 			if (!cond.enabled) {
 				REX::INFO(
 					"[recx] ModelSwaps '{}': disabled by {}#{}",
-					rec.id,
+					canonicalId,
 					winCond ? winCond->relPath : "",
 					winCond ? winCond->entryIndex : 0);
 				continue;
 			}
 
 			auto rule = std::make_unique<CompiledRule>();
-			rule->id = winCond ? winCond->recordId : winSwaps->recordId;
+			rule->id = canonicalId;
 			rule->when = cond.when;
 			rule->priority = cond.priority;
 			rule->debugLog = cond.debugLog;
@@ -1870,6 +1955,9 @@ namespace
 				}
 			}
 
+			rule->hasPluginFilter = cond.hasPluginFilter;
+			rule->hasFormFilter = cond.hasFormFilter;
+			rule->hasFormTypeFilter = cond.hasFormTypeFilter;
 			rule->pluginFilterLower = std::move(cond.pluginsLower);
 			rule->formTypeFilterUpper = std::move(cond.formTypesUpper);
 			for (const auto& fref : cond.forms) {
@@ -1882,6 +1970,18 @@ namespace
 						fref.plugin,
 						fref.localID);
 				}
+			}
+			if (rule->hasPluginFilter && rule->pluginFilterLower.empty()) {
+				REX::WARN("[recx] ModelSwaps '{}': explicit 'plugins' filter resolved to 0 entries - skipped", rule->id);
+				continue;
+			}
+			if (rule->hasFormTypeFilter && rule->formTypeFilterUpper.empty()) {
+				REX::WARN("[recx] ModelSwaps '{}': explicit 'formTypes' filter resolved to 0 entries - skipped", rule->id);
+				continue;
+			}
+			if (rule->hasFormFilter && rule->formFilter.empty()) {
+				REX::WARN("[recx] ModelSwaps '{}': explicit 'forms' filter resolved to 0 loaded forms - skipped", rule->id);
+				continue;
 			}
 
 			for (const auto& item : winSwaps->value) {
@@ -1905,6 +2005,7 @@ namespace
 					if (ModelExistsInDB(cleaned.c_str())) {
 						def.toFirstPersonExplicit = cleaned;
 						def.hasExplicitFirstPerson = true;
+						g_hasAnyExplicitFirstPerson = true;
 					} else {
 						REX::WARN("[recx] ModelSwaps '{}': explicit toFirstPerson '{}' missing from Data/BA2 - ignored", rule->id, cleaned);
 					}
@@ -1955,13 +2056,13 @@ namespace
 				return;
 			}
 			for (const auto& bound : it->second) {
-				if (!bound.rule->formTypeFilterUpper.empty() && !bound.rule->formTypeFilterUpper.contains(a_typeTag)) {
+				if (bound.rule->hasFormTypeFilter && !bound.rule->formTypeFilterUpper.contains(a_typeTag)) {
 					continue;
 				}
-				if (!bound.rule->formFilter.empty() && !bound.rule->formFilter.contains(a_owner->GetFormID())) {
+				if (bound.rule->hasFormFilter && !bound.rule->formFilter.contains(a_owner->GetFormID())) {
 					continue;
 				}
-				if (!MatchesPluginFilter(a_owner, bound.rule->pluginFilterLower)) {
+				if (bound.rule->hasPluginFilter && !MatchesPluginFilter(a_owner, bound.rule->pluginFilterLower)) {
 					continue;
 				}
 				g_boundTable[a_model].push_back(bound);
