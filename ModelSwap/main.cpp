@@ -1,9 +1,11 @@
-// ModelSwap 1.0 - General, data-driven Fallout 76-style model swapper for Fallout 4 (F4SE, CommonLibF4).
+// ModelSwap 1.1 - General, .recx-driven Fallout 76-style model swapper for Fallout 4 (F4SE, CommonLibF4).
 //
-// Reads drop-in JSON rule files from:
-//   Data\F4SE\Plugins\ModelSwap\*.json
+// Reads .recx 1.12 ModelSwaps own-record files from:
+//   Data\Plugins\<Provider>\ModelSwaps\*.recx (plus direct subfolders one level deep)
 //
-// Evaluates keyword presence (missingKeyword / hasKeyword) across all 3D loading paths:
+// Supports block-by-block provider merging in load order (condition + swaps), base part files,
+// keyword triggers (missingKeyword / hasKeyword), fitted OMOD triggers (fitted / notFitted), and
+// unconditional (always) swaps across all 3D loading paths:
 //   * Worn / equipped 3rd-person and 1st-person OMOD attachments
 //     (BGSObjectInstanceExtra::LoadAndAttach3D, Queue3D_1/2/3, Mod::GetModelFileName)
 //   * Parked Power Armor furniture & live Workbench previews (Mod::TryAttach3DRecurse)
@@ -41,9 +43,9 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <memory>
-#include <sstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -76,8 +78,23 @@ namespace
 	enum class MatchWhen : std::uint8_t
 	{
 		kMissingKeyword,
-		kHasKeyword
+		kHasKeyword,
+		kFitted,
+		kNotFitted,
+		kAlways
 	};
+
+	const char* MatchWhenName(MatchWhen a_w) noexcept
+	{
+		switch (a_w) {
+		case MatchWhen::kMissingKeyword: return "missingKeyword";
+		case MatchWhen::kHasKeyword: return "hasKeyword";
+		case MatchWhen::kFitted: return "fitted";
+		case MatchWhen::kNotFitted: return "notFitted";
+		case MatchWhen::kAlways: return "always";
+		default: return "unknown";
+		}
+	}
 
 	struct SwapDef
 	{
@@ -92,15 +109,18 @@ namespace
 
 	struct CompiledRule
 	{
-		std::string                        name;
-		std::string                        sourceFile;
-		MatchWhen                          when{ MatchWhen::kMissingKeyword };
+		std::string                        id;
+		std::string                        sourceSummary;
+		MatchWhen                          when{ MatchWhen::kAlways };
 		const RE::BGSKeyword*              keyword{ nullptr };
 		const RE::BGSKeyword*              requireAttachPoint{ nullptr };
 		std::int32_t                       priority{ 0 };
+		std::int32_t                       providerOrder{ 0 };
+		std::string                        tieBreakPathLower;
 		bool                               debugLog{ false };
 		std::unordered_set<RE::TESFormID>  keywordAddModIDs;
 		std::unordered_set<RE::TESFormID>  keywordRemModIDs;
+		std::unordered_set<RE::TESFormID>  fittedModIDs;
 		std::unordered_set<RE::TESFormID>  attachPointModIDs;
 		std::vector<std::string>           pluginFilterLower;
 		std::unordered_set<RE::TESFormID>  formFilter;
@@ -121,7 +141,6 @@ namespace
 	};
 
 	std::atomic<bool>                                                g_ready{ false };
-	bool                                                             g_globalDebugLog{ false };
 	std::vector<std::unique_ptr<CompiledRule>>                       g_rules;
 	std::unordered_map<const RE::TESModel*, std::vector<BoundSwap>>  g_boundTable;
 	std::vector<VptrHookEntry>                                       g_vptrOriginals;
@@ -232,15 +251,10 @@ namespace
 		bool prev_;
 	};
 
-	// ------------------------------------------------------------------ string & path helpers
+	// ------------------------------------------------------------------ string, .recx & path helpers
 	std::string ToLowerASCII(std::string_view a_sv)
 	{
-		std::string out;
-		out.reserve(a_sv.size());
-		for (unsigned char c : a_sv) {
-			out.push_back(static_cast<char>(std::tolower(c)));
-		}
-		return out;
+		return json_min::FoldASCII(a_sv);
 	}
 
 	std::string ToUpperASCII(std::string_view a_sv)
@@ -248,25 +262,149 @@ namespace
 		std::string out;
 		out.reserve(a_sv.size());
 		for (unsigned char c : a_sv) {
-			out.push_back(static_cast<char>(std::toupper(c)));
+			if (c >= 'a' && c <= 'z') {
+				out.push_back(static_cast<char>(c - 'a' + 'A'));
+			} else {
+				out.push_back(static_cast<char>(c));
+			}
 		}
 		return out;
 	}
 
+	std::string_view TrimASCII(std::string_view a_sv) noexcept
+	{
+		while (!a_sv.empty() && (a_sv.front() == ' ' || a_sv.front() == '\t' || a_sv.front() == '\r' || a_sv.front() == '\n')) {
+			a_sv.remove_prefix(1);
+		}
+		while (!a_sv.empty() && (a_sv.back() == ' ' || a_sv.back() == '\t' || a_sv.back() == '\r' || a_sv.back() == '\n')) {
+			a_sv.remove_suffix(1);
+		}
+		return a_sv;
+	}
+
+	bool IsRecxNoteKey(std::string_view a_key) noexcept
+	{
+		return (!a_key.empty() && a_key.front() == '_') || json_min::EqualFoldASCII(a_key, "comment");
+	}
+
+	bool IsRecxModKey(std::string_view a_key) noexcept
+	{
+		const auto colon = a_key.find(':');
+		return colon != std::string_view::npos && colon > 0;
+	}
+
+	std::size_t EditDistanceFold(std::string_view a_a, std::string_view a_b)
+	{
+		const std::string fa = ToLowerASCII(a_a);
+		const std::string fb = ToLowerASCII(a_b);
+		std::vector<std::size_t> row(fb.size() + 1);
+		for (std::size_t j = 0; j <= fb.size(); ++j) {
+			row[j] = j;
+		}
+		for (std::size_t i = 1; i <= fa.size(); ++i) {
+			std::size_t prev = row[0];
+			row[0] = i;
+			for (std::size_t j = 1; j <= fb.size(); ++j) {
+				const std::size_t cur = row[j];
+				const std::size_t cost = (fa[i - 1] == fb[j - 1]) ? 0u : 1u;
+				row[j] = std::min({ row[j] + 1, row[j - 1] + 1, prev + cost });
+				prev = cur;
+			}
+		}
+		return row.back();
+	}
+
+	std::string SuggestKey(std::string_view a_key, const std::vector<std::string_view>& a_known)
+	{
+		std::vector<std::string_view> sorted = a_known;
+		std::sort(sorted.begin(), sorted.end());
+		std::size_t      bestDist = 3;
+		std::string_view bestName;
+		for (const auto cand : sorted) {
+			const auto d = EditDistanceFold(a_key, cand);
+			if (d <= 2 && d < bestDist) {
+				bestDist = d;
+				bestName = cand;
+			}
+		}
+		return std::string(bestName);
+	}
+
+	void WarnUnknownKey(
+		std::string_view                     a_file,
+		std::string_view                     a_at,
+		std::string_view                     a_key,
+		const std::vector<std::string_view>& a_known)
+	{
+		const auto sug = SuggestKey(a_key, a_known);
+		if (!sug.empty()) {
+			REX::WARN("[recx] {} {}: unknown key '{}' - did you mean '{}'?", a_file, a_at, a_key, sug);
+		} else {
+			REX::WARN("[recx] {} {}: unknown key '{}'", a_file, a_at, a_key);
+		}
+	}
+
+	void WarnDuplicateKeys(const json_min::Value& a_val, std::string_view a_file, const std::string& a_at)
+	{
+		if (a_val.IsObject()) {
+			const auto& obj = a_val.AsObject();
+			for (const auto& dup : obj.dupKeys) {
+				REX::WARN("[recx] {} {}: duplicate key '{}' (first wins)", a_file, a_at.empty() ? "/" : a_at, dup);
+			}
+			for (const auto& [k, v] : obj.members) {
+				WarnDuplicateKeys(v, a_file, a_at + "/" + k);
+			}
+		} else if (a_val.IsArray()) {
+			const auto& arr = a_val.AsArray();
+			for (std::size_t i = 0; i < arr.size(); ++i) {
+				WarnDuplicateKeys(arr[i], a_file, a_at + "/" + std::to_string(i));
+			}
+		}
+	}
+
+	bool EndsWithPluginExt(std::string_view a_name) noexcept
+	{
+		if (a_name.size() <= 4) {
+			return false;
+		}
+		const auto ext = a_name.substr(a_name.size() - 4);
+		return json_min::EqualFoldASCII(ext, ".esm") ||
+			   json_min::EqualFoldASCII(ext, ".esp") ||
+			   json_min::EqualFoldASCII(ext, ".esl");
+	}
+
+	bool IsValidPluginFilename(std::string_view a_raw) noexcept
+	{
+		const auto s = TrimASCII(a_raw);
+		if (!EndsWithPluginExt(s)) {
+			return false;
+		}
+		for (char c : s) {
+			if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool IsMeshPath(std::string_view a_raw) noexcept
+	{
+		const auto s = TrimASCII(a_raw);
+		return s.size() > 4 && json_min::EqualFoldASCII(s.substr(s.size() - 4), ".nif");
+	}
+
 	std::string CleanModelPath(std::string_view a_raw)
 	{
+		const auto  trimmed = TrimASCII(a_raw);
 		std::string s;
-		s.reserve(a_raw.size());
-		for (char c : a_raw) {
+		s.reserve(trimmed.size());
+		for (char c : trimmed) {
 			s.push_back(c == '/' ? '\\' : c);
 		}
-		while (!s.empty() && (s.front() == '\\' || s.front() == ' ')) {
+		while (!s.empty() && s.front() == '\\') {
 			s.erase(s.begin());
 		}
-		while (!s.empty() && s.back() == ' ') {
-			s.pop_back();
-		}
-		if (s.size() >= 7 && _strnicmp(s.c_str(), "meshes\\", 7) == 0) {
+		if (s.size() >= 7 && json_min::EqualFoldASCII(std::string_view(s).substr(0, 7), "meshes\\")) {
 			s.erase(0, 7);
 		}
 		return s;
@@ -292,47 +430,71 @@ namespace
 		return out;
 	}
 
-	bool ParsePluginFormSpec(std::string_view a_spec, std::string& a_pluginOut, RE::TESFormID& a_rawIdOut)
+	struct RecxFormRef
+	{
+		std::string   plugin;
+		RE::TESFormID localID{ 0 };
+	};
+
+	// .recx form ref law: "Plugin.ext|0xLOCALID" (1-8 hex digits) or "Plugin.ext|DECIMAL" (leading zeros never octal).
+	bool ParseRecxFormRef(std::string_view a_spec, RecxFormRef& a_out)
 	{
 		const std::size_t bar = a_spec.find('|');
-		if (bar == std::string_view::npos || bar == 0 || bar + 1 >= a_spec.size()) {
+		if (bar == std::string_view::npos) {
 			return false;
 		}
-		a_pluginOut = std::string(a_spec.substr(0, bar));
-		std::string_view idStr = a_spec.substr(bar + 1);
-		if (idStr.size() >= 2 && idStr[0] == '0' && (idStr[1] == 'x' || idStr[1] == 'X')) {
-			idStr.remove_prefix(2);
-		}
-		if (idStr.empty()) {
+		const auto plug = TrimASCII(a_spec.substr(0, bar));
+		const auto num = TrimASCII(a_spec.substr(bar + 1));
+		if (plug.empty() || num.empty() || !EndsWithPluginExt(plug)) {
 			return false;
 		}
-		std::uint32_t val = 0;
-		const auto [ptr, ec] = std::from_chars(idStr.data(), idStr.data() + idStr.size(), val, 16);
-		if (ec != std::errc{} || ptr != idStr.data() + idStr.size()) {
+		if (plug.find('|') != std::string_view::npos) {
 			return false;
 		}
-		a_rawIdOut = val;
+		std::uint64_t val = 0;
+		if (num.size() >= 2 && num[0] == '0' && (num[1] == 'x' || num[1] == 'X')) {
+			const auto hex = num.substr(2);
+			if (hex.empty() || hex.size() > 8) {
+				return false;
+			}
+			const auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), val, 16);
+			if (ec != std::errc{} || ptr != hex.data() + hex.size()) {
+				return false;
+			}
+		} else {
+			for (char c : num) {
+				if (c < '0' || c > '9') {
+					return false;
+				}
+			}
+			const auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val, 10);
+			if (ec != std::errc{} || ptr != num.data() + num.size()) {
+				return false;
+			}
+		}
+		if (val > 0xFFFFFFFFu) {
+			return false;
+		}
+		a_out.plugin = std::string(plug);
+		a_out.localID = static_cast<RE::TESFormID>(val);
 		return true;
 	}
 
-	RE::BGSKeyword* ResolveKeyword(RE::TESDataHandler* a_dh, std::string_view a_spec)
+	RE::TESFormID ResolveRecxFormID(RE::TESDataHandler* a_dh, const RecxFormRef& a_ref)
 	{
-		if (!a_dh || a_spec.empty()) {
+		if (!a_dh || a_ref.plugin.empty()) {
+			return 0;
+		}
+		return a_dh->LookupFormID(a_ref.localID, a_ref.plugin);
+	}
+
+	template <class T>
+	T* ResolveRecxForm(RE::TESDataHandler* a_dh, const RecxFormRef& a_ref)
+	{
+		if (!a_dh || a_ref.plugin.empty()) {
 			return nullptr;
 		}
-		std::string   plugin;
-		RE::TESFormID rawID = 0;
-		if (ParsePluginFormSpec(a_spec, plugin, rawID)) {
-			return a_dh->LookupForm<RE::BGSKeyword>(rawID, plugin);
-		}
-		const std::string target{ a_spec };
-		const auto&       kws = a_dh->GetFormArray<RE::BGSKeyword>();
-		for (auto* kw : kws) {
-			if (kw && kw->formEditorID.c_str() && _stricmp(kw->formEditorID.c_str(), target.c_str()) == 0) {
-				return kw;
-			}
-		}
-		return nullptr;
+		return a_dh->LookupForm<T>(a_ref.localID, a_ref.plugin);
 	}
 
 	bool MatchesPluginFilter(const RE::TESForm* a_form, const std::vector<std::string>& a_pluginsLower)
@@ -390,7 +552,7 @@ namespace
 	}
 
 	// ------------------------------------------------------------------ rule evaluation
-	bool EvaluateRule(const CompiledRule& a_rule, const ActiveContext& a_ctx, bool& a_outHasKeyword) noexcept
+	bool EvaluateRule(const CompiledRule& a_rule, const ActiveContext& a_ctx, bool& a_outTriggerState) noexcept
 	{
 		if (a_rule.requireAttachPoint) {
 			bool hasAttachSlot = false;
@@ -403,9 +565,28 @@ namespace
 				}
 			}
 			if (!hasAttachSlot) {
-				a_outHasKeyword = false;
+				a_outTriggerState = false;
 				return false;
 			}
+		}
+
+		if (a_rule.when == MatchWhen::kAlways) {
+			a_outTriggerState = true;
+			return true;
+		}
+
+		if (a_rule.when == MatchWhen::kFitted || a_rule.when == MatchWhen::kNotFitted) {
+			bool hasFittedMod = false;
+			if (a_ctx.extra && a_ctx.extra->values) {
+				for (const auto& idx : a_ctx.extra->GetIndexData()) {
+					if (idx.disabled == 0 && a_rule.fittedModIDs.contains(idx.objectID)) {
+						hasFittedMod = true;
+						break;
+					}
+				}
+			}
+			a_outTriggerState = hasFittedMod;
+			return (a_rule.when == MatchWhen::kFitted) ? hasFittedMod : !hasFittedMod;
 		}
 
 		bool hasKeyword = false;
@@ -441,11 +622,11 @@ namespace
 			}
 		}
 
-		a_outHasKeyword = hasKeyword;
+		a_outTriggerState = hasKeyword;
 		return (a_rule.when == MatchWhen::kMissingKeyword) ? !hasKeyword : hasKeyword;
 	}
 
-	const BoundSwap* SelectSwap(const RE::TESModel* a_model, bool a_forFirstPerson, bool& a_outHasKeyword) noexcept
+	const BoundSwap* SelectSwap(const RE::TESModel* a_model, bool a_forFirstPerson, bool& a_outTriggerState) noexcept
 	{
 		if (!g_ready.load(std::memory_order_acquire) || !a_model) {
 			return nullptr;
@@ -463,8 +644,8 @@ namespace
 		const auto& ctx = g_tlsCtxStack[g_tlsCtxDepth - 1];
 		bool        matchedAnyCondition = false;
 		for (const auto& bound : it->second) {
-			bool hasKw = false;
-			if (!EvaluateRule(*bound.rule, ctx, hasKw)) {
+			bool trig = false;
+			if (!EvaluateRule(*bound.rule, ctx, trig)) {
 				continue;
 			}
 			matchedAnyCondition = true;
@@ -477,7 +658,7 @@ namespace
 				g_stats.skippedNoFirstPerson.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
-			a_outHasKeyword = hasKw;
+			a_outTriggerState = trig;
 			return &bound;
 		}
 
@@ -487,9 +668,9 @@ namespace
 		return nullptr;
 	}
 
-	void MaybeLogSwap(const BoundSwap& a_bound, const char* a_chosenPath, bool a_firstPerson, bool a_hasKeyword)
+	void MaybeLogSwap(const BoundSwap& a_bound, const char* a_chosenPath, bool a_firstPerson, bool a_trig)
 	{
-		bool shouldLog = g_globalDebugLog || a_bound.rule->debugLog;
+		bool shouldLog = a_bound.rule->debugLog;
 		if (!shouldLog) {
 			auto budget = g_stats.sampleLogBudget.load(std::memory_order_relaxed);
 			while (budget > 0) {
@@ -502,11 +683,12 @@ namespace
 		if (shouldLog) {
 			const auto& ctx = g_tlsCtxStack[g_tlsCtxDepth - 1];
 			REX::INFO(
-				"swap [{}] rule='{}' 1st={} hasKw={} '{}' -> '{}'",
+				"swap [{}] modelSwap='{}' when={} 1st={} state={} '{}' -> '{}'",
 				ctx.source,
-				a_bound.rule->name,
+				a_bound.rule->id,
+				MatchWhenName(a_bound.rule->when),
 				a_firstPerson,
-				a_hasKeyword,
+				a_trig,
 				a_bound.swap->fromDisplay,
 				a_chosenPath);
 		}
@@ -517,10 +699,10 @@ namespace
 	const char* HookTESModelGetModel(const RE::TESModel* a_self)
 	{
 		g_stats.getModelCalls.fetch_add(1, std::memory_order_relaxed);
-		bool hasKw = false;
-		if (const auto* bound = SelectSwap(a_self, g_tlsFirstPerson, hasKw)) {
+		bool trig = false;
+		if (const auto* bound = SelectSwap(a_self, g_tlsFirstPerson, trig)) {
 			g_stats.swapsApplied.fetch_add(1, std::memory_order_relaxed);
-			MaybeLogSwap(*bound, bound->swap->to.c_str(), g_tlsFirstPerson, hasKw);
+			MaybeLogSwap(*bound, bound->swap->to.c_str(), g_tlsFirstPerson, trig);
 			return bound->swap->to.c_str();
 		}
 		if (a_self) {
@@ -537,7 +719,6 @@ namespace
 
 	// ------------------------------------------------------------------ hooks: vtable overrides
 	// TESObjectREFR::Load3D (vtable[0] slot 0x86, ID 179707, RVA 0x0050AF40)
-	// Covers dropped/placed world objects of every form type (ARMO, WEAP, MISC, ALCH, AMMO, BOOK, STAT, FURN, ...).
 	using RefLoad3D_t = RE::NiAVObject* (*)(RE::TESObjectREFR*, bool);
 	RefLoad3D_t g_origRefLoad3D{ nullptr };
 
@@ -561,7 +742,6 @@ namespace
 	}
 
 	// TESObjectARMO::LoadGraphics (vtable[0] slot 0x55, ID 99317, RVA 0x00456C10)
-	// Belt-and-suspenders coverage for any direct ARMO::LoadGraphics call outside TESObjectREFR::Load3D.
 	using LoadGraphics_t = RE::NiAVObject* (*)(RE::TESObjectARMO*, RE::TESObjectREFR*);
 	LoadGraphics_t g_origArmorLoadGraphics{ nullptr };
 
@@ -582,7 +762,6 @@ namespace
 
 	// nsInventory3DManager::NewInventoryMenuItemLoadTask::DoRequestHandles (vtable[0] slot 15, ID 46059, RVA 0x010600A0)
 	// Verified 1.11.240 offsets: +0xD8 = TESBoundObject*, +0xE0 = TESObjectREFR* (tempRef).
-	// Covers Pip-Boy, Transfer, Barter, Container, Loot, and Workbench inventory 3D previews for ARMO, WEAP, MISC, etc.
 	using DoRequestHandles_t = std::uintptr_t (*)(void*);
 	DoRequestHandles_t g_origInvDoRequestHandles{ nullptr };
 
@@ -684,8 +863,8 @@ namespace
 	{
 		ScopedFirstPerson fp{ a_firstPerson };
 		if (a_firstPerson && a_self && a_outBuf && a_bufSize > 0) {
-			bool hasKw = false;
-			if (const auto* bound = SelectSwap(static_cast<const RE::TESModel*>(a_self), true, hasKw)) {
+			bool trig = false;
+			if (const auto* bound = SelectSwap(static_cast<const RE::TESModel*>(a_self), true, trig)) {
 				if (bound->swap->hasExplicitFirstPerson &&
 					bound->swap->toFirstPersonExplicit.size() + 1 <= a_bufSize) {
 					std::memcpy(
@@ -694,7 +873,7 @@ namespace
 						bound->swap->toFirstPersonExplicit.size() + 1);
 					g_stats.swapsApplied.fetch_add(1, std::memory_order_relaxed);
 					g_stats.explicitFirstPersonApplied.fetch_add(1, std::memory_order_relaxed);
-					MaybeLogSwap(*bound, a_outBuf, true, hasKw);
+					MaybeLogSwap(*bound, a_outBuf, true, trig);
 					return true;
 				}
 			}
@@ -839,23 +1018,508 @@ namespace
 		return ok;
 	}
 
-	// ------------------------------------------------------------------ config loading & rule compilation
-	std::filesystem::path FindConfigDirectory()
+	// ------------------------------------------------------------------ .recx ModelSwaps loader
+	std::filesystem::path FindPluginsDirectory()
 	{
 		namespace fs = std::filesystem;
-		fs::path        rel = fs::path("Data") / "F4SE" / "Plugins" / "ModelSwap";
+		fs::path        rel = fs::path("Data") / "Plugins";
 		std::error_code ec;
 		if (fs::exists(rel, ec) && fs::is_directory(rel, ec)) {
 			return rel;
 		}
 		wchar_t exeBuf[MAX_PATH]{};
 		if (GetModuleFileNameW(nullptr, exeBuf, MAX_PATH) > 0) {
-			fs::path beside = fs::path(exeBuf).parent_path() / "Data" / "F4SE" / "Plugins" / "ModelSwap";
+			fs::path beside = fs::path(exeBuf).parent_path() / "Data" / "Plugins";
 			if (fs::exists(beside, ec) && fs::is_directory(beside, ec)) {
 				return beside;
 			}
 		}
 		return rel;
+	}
+
+	std::optional<std::filesystem::path> FindChildCaseFree(
+		const std::filesystem::path& a_dir,
+		std::string_view             a_name)
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		if (!fs::is_directory(a_dir, ec)) {
+			return std::nullopt;
+		}
+		std::vector<fs::path> entries;
+		for (const auto& e : fs::directory_iterator(a_dir, ec)) {
+			entries.push_back(e.path());
+		}
+		std::sort(entries.begin(), entries.end(), [](const fs::path& a_l, const fs::path& a_r) {
+			return ToLowerASCII(a_l.filename().string()) < ToLowerASCII(a_r.filename().string());
+		});
+		for (const auto& p : entries) {
+			if (json_min::EqualFoldASCII(p.filename().string(), a_name)) {
+				return p;
+			}
+		}
+		return std::nullopt;
+	}
+
+	json_min::Value DeepMergeObjects(const json_min::Value& a_under, const json_min::Value& a_over)
+	{
+		if (!a_under.IsObject() || !a_over.IsObject()) {
+			return a_over;
+		}
+		json_min::Value out = a_under;
+		auto&           outObj = out.AsObjectMut();
+		for (const auto& [k, v] : a_over.AsObject().members) {
+			if (auto* existing = outObj.FindMutCI(k); existing && existing->IsObject() && v.IsObject()) {
+				*existing = DeepMergeObjects(*existing, v);
+			} else {
+				outObj.SetOrReplaceCI(k, v);
+			}
+		}
+		return out;
+	}
+
+	// .recx 1.8 `base`: merge part files beside the file, then in ModelSwaps\Parts\<name>.recx (depth <= 8).
+	json_min::Value ExpandBaseParts(
+		const json_min::Value&             a_entry,
+		const std::filesystem::path&       a_filePath,
+		const std::filesystem::path&       a_catDir,
+		std::string_view                   a_relFile,
+		std::string_view                   a_at,
+		int                                a_depth,
+		std::unordered_set<std::string>&   a_seen)
+	{
+		if (!a_entry.IsObject()) {
+			return a_entry;
+		}
+		const auto* basePair = a_entry.FindEntryCI("base");
+		if (!basePair) {
+			return a_entry;
+		}
+
+		std::vector<std::string> names;
+		if (basePair->second.IsString()) {
+			names.push_back(basePair->second.AsString());
+		} else if (basePair->second.IsArray()) {
+			for (const auto& item : basePair->second.AsArray()) {
+				if (item.IsString() && !item.AsString().empty()) {
+					names.push_back(item.AsString());
+				} else {
+					REX::WARN("[recx] {} {}: base entry not-path", a_relFile, a_at);
+				}
+			}
+		} else {
+			REX::WARN("[recx] {} {}: base not-path", a_relFile, a_at);
+		}
+
+		json_min::Value under;
+		under.data = json_min::Value::Object{};
+
+		for (const auto& rawName : names) {
+			if (rawName.empty()) {
+				REX::WARN("[recx] {} {}: base not-path", a_relFile, a_at);
+				continue;
+			}
+			const std::string wantFile = rawName + ".recx";
+			std::optional<std::filesystem::path> found = FindChildCaseFree(a_filePath.parent_path(), wantFile);
+			if (!found) {
+				if (auto partsDir = FindChildCaseFree(a_catDir, "Parts")) {
+					found = FindChildCaseFree(*partsDir, wantFile);
+				}
+			}
+			if (!found) {
+				REX::WARN("[recx] {} {}: base '{}' not-found", a_relFile, a_at, rawName);
+				continue;
+			}
+			std::error_code ec;
+			const auto      normAbs = ToLowerASCII(std::filesystem::weakly_canonical(*found, ec).string());
+			if (a_depth >= 8 || a_seen.contains(normAbs)) {
+				REX::WARN("[recx] {} {}: base '{}' cycle", a_relFile, a_at, rawName);
+				continue;
+			}
+			json_min::Value doc;
+			std::string     refusal, err;
+			if (!json_min::ReadRecxFile(*found, doc, refusal, err)) {
+				REX::WARN("[recx] {} {}: base '{}' not-part ({})", a_relFile, a_at, rawName, refusal);
+				continue;
+			}
+			const auto* partVal = doc.FindCI("part");
+			if (!partVal || !partVal->IsObject()) {
+				REX::WARN("[recx] {} {}: base '{}' not-part", a_relFile, a_at, rawName);
+				continue;
+			}
+			a_seen.insert(normAbs);
+			const auto expanded = ExpandBaseParts(*partVal, *found, a_catDir, a_relFile, a_at, a_depth + 1, a_seen);
+			a_seen.erase(normAbs);
+			under = DeepMergeObjects(under, expanded);
+		}
+
+		json_min::Value own;
+		json_min::Value::Object ownObj;
+		for (const auto& [k, v] : a_entry.AsObject().members) {
+			if (!json_min::EqualFoldASCII(k, "base")) {
+				ownObj.members.emplace_back(k, v);
+			}
+		}
+		own.data = std::move(ownObj);
+		return DeepMergeObjects(under, own);
+	}
+
+	struct ParsedCondition
+	{
+		bool                                enabled{ true };
+		MatchWhen                           when{ MatchWhen::kAlways };
+		bool                                hasExplicitWhen{ false };
+		std::optional<RecxFormRef>          keyword;
+		std::vector<RecxFormRef>            mods;
+		std::optional<RecxFormRef>          requireAttachPoint;
+		std::int32_t                        priority{ 0 };
+		std::vector<std::string>            pluginsLower;
+		std::vector<RecxFormRef>            forms;
+		std::unordered_set<std::string>     formTypesUpper;
+		bool                                debugLog{ false };
+	};
+
+	struct ParsedSwapItem
+	{
+		std::string from;
+		std::string to;
+		std::string toFirstPerson;
+	};
+
+	std::optional<ParsedCondition> ParseConditionBlock(
+		const json_min::Value& a_val,
+		std::string_view       a_file,
+		std::string_view       a_entryAt,
+		std::string_view       a_blockKey)
+	{
+		if (!a_val.IsObject()) {
+			REX::WARN("[recx] {} {}: '{}' not-object", a_file, a_entryAt, a_blockKey);
+			return std::nullopt;
+		}
+		const std::string at = std::string(a_entryAt) + "/" + std::string(a_blockKey);
+		static const std::vector<std::string_view> kCondKeys{
+			"enabled", "when", "keyword", "mod", "requireAttachPoint",
+			"priority", "plugins", "forms", "formTypes", "debugLog"
+		};
+		static const std::vector<std::string_view> kWhenWords{
+			"missingKeyword", "hasKeyword", "fitted", "notFitted", "always"
+		};
+		static const std::vector<std::string_view> kFormTypes{
+			"OMOD", "ARMO", "WEAP", "MISC", "KEYM", "ALCH", "AMMO", "BOOK", "NOTE", "STAT", "ACTI", "FURN", "CONT"
+		};
+
+		ParsedCondition out;
+		for (const auto& [k, v] : a_val.AsObject().members) {
+			if (IsRecxNoteKey(k)) {
+				continue;
+			}
+			if (IsRecxModKey(k)) {
+				REX::WARN("[recx] {} {}: mod-key '{}' skipped", a_file, at, k);
+				continue;
+			}
+			if (json_min::EqualFoldASCII(k, "enabled")) {
+				if (!v.IsBool()) {
+					REX::WARN("[recx] {} {}: '{}' not-boolean", a_file, at, k);
+					continue;
+				}
+				out.enabled = v.AsBool(true);
+			} else if (json_min::EqualFoldASCII(k, "debugLog")) {
+				if (!v.IsBool()) {
+					REX::WARN("[recx] {} {}: '{}' not-boolean", a_file, at, k);
+					continue;
+				}
+				out.debugLog = v.AsBool(false);
+			} else if (json_min::EqualFoldASCII(k, "when")) {
+				if (!v.IsString()) {
+					REX::WARN("[recx] {} {}: '{}' not-word", a_file, at, k);
+					return std::nullopt;
+				}
+				const auto& w = v.AsString();
+				if (json_min::EqualFoldASCII(w, "missingKeyword")) {
+					out.when = MatchWhen::kMissingKeyword;
+				} else if (json_min::EqualFoldASCII(w, "hasKeyword")) {
+					out.when = MatchWhen::kHasKeyword;
+				} else if (json_min::EqualFoldASCII(w, "fitted")) {
+					out.when = MatchWhen::kFitted;
+				} else if (json_min::EqualFoldASCII(w, "notFitted")) {
+					out.when = MatchWhen::kNotFitted;
+				} else if (json_min::EqualFoldASCII(w, "always")) {
+					out.when = MatchWhen::kAlways;
+				} else {
+					const auto sug = SuggestKey(w, kWhenWords);
+					if (!sug.empty()) {
+						REX::WARN("[recx] {} {}: when '{}' not-word - did you mean '{}'?", a_file, at, w, sug);
+					} else {
+						REX::WARN("[recx] {} {}: when '{}' not-word", a_file, at, w);
+					}
+					return std::nullopt;
+				}
+				out.hasExplicitWhen = true;
+			} else if (json_min::EqualFoldASCII(k, "keyword")) {
+				RecxFormRef ref;
+				if (!v.IsString() || !ParseRecxFormRef(v.AsString(), ref)) {
+					REX::WARN("[recx] {} {}: '{}' not-form", a_file, at, k);
+					continue;
+				}
+				out.keyword = std::move(ref);
+			} else if (json_min::EqualFoldASCII(k, "requireAttachPoint")) {
+				RecxFormRef ref;
+				if (!v.IsString() || !ParseRecxFormRef(v.AsString(), ref)) {
+					REX::WARN("[recx] {} {}: '{}' not-form", a_file, at, k);
+					continue;
+				}
+				out.requireAttachPoint = std::move(ref);
+			} else if (json_min::EqualFoldASCII(k, "mod")) {
+				if (v.IsString()) {
+					RecxFormRef ref;
+					if (!ParseRecxFormRef(v.AsString(), ref)) {
+						REX::WARN("[recx] {} {}: '{}' not-form", a_file, at, k);
+						continue;
+					}
+					out.mods.push_back(std::move(ref));
+				} else if (v.IsArray()) {
+					std::vector<RecxFormRef> parsed;
+					for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
+						const auto& mv = v.AsArray()[i];
+						RecxFormRef ref;
+						if (!mv.IsString() || !ParseRecxFormRef(mv.AsString(), ref)) {
+							REX::WARN("[recx] {} {}/{}/{}: not-form", a_file, at, k, i);
+							continue;
+						}
+						parsed.push_back(std::move(ref));
+					}
+					if (parsed.empty()) {
+						REX::WARN("[recx] {} {}: '{}' empty", a_file, at, k);
+						continue;
+					}
+					out.mods = std::move(parsed);
+				} else {
+					REX::WARN("[recx] {} {}: '{}' not-form", a_file, at, k);
+					continue;
+				}
+			} else if (json_min::EqualFoldASCII(k, "priority")) {
+				if (!v.IsInt()) {
+					REX::WARN("[recx] {} {}: '{}' not-integer", a_file, at, k);
+					continue;
+				}
+				const auto pv = v.AsInt(0);
+				if (pv < std::numeric_limits<std::int32_t>::min() || pv > std::numeric_limits<std::int32_t>::max()) {
+					REX::WARN("[recx] {} {}: '{}' not-integer (out of range)", a_file, at, k);
+					continue;
+				}
+				out.priority = static_cast<std::int32_t>(pv);
+			} else if (json_min::EqualFoldASCII(k, "plugins")) {
+				if (!v.IsArray()) {
+					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
+					continue;
+				}
+				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
+					const auto& pv = v.AsArray()[i];
+					if (!pv.IsString() || !IsValidPluginFilename(pv.AsString())) {
+						REX::WARN("[recx] {} {}/{}/{}: not-plugin", a_file, at, k, i);
+						continue;
+					}
+					out.pluginsLower.push_back(ToLowerASCII(TrimASCII(pv.AsString())));
+				}
+			} else if (json_min::EqualFoldASCII(k, "forms")) {
+				if (!v.IsArray()) {
+					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
+					continue;
+				}
+				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
+					const auto& fv = v.AsArray()[i];
+					RecxFormRef ref;
+					if (!fv.IsString() || !ParseRecxFormRef(fv.AsString(), ref)) {
+						REX::WARN("[recx] {} {}/{}/{}: not-form", a_file, at, k, i);
+						continue;
+					}
+					out.forms.push_back(std::move(ref));
+				}
+			} else if (json_min::EqualFoldASCII(k, "formTypes")) {
+				if (!v.IsArray()) {
+					REX::WARN("[recx] {} {}: '{}' not-list", a_file, at, k);
+					continue;
+				}
+				for (std::size_t i = 0; i < v.AsArray().size(); ++i) {
+					const auto& ftv = v.AsArray()[i];
+					if (!ftv.IsString()) {
+						REX::WARN("[recx] {} {}/{}/{}: not-word", a_file, at, k, i);
+						continue;
+					}
+					const auto up = ToUpperASCII(ftv.AsString());
+					bool       known = false;
+					for (const auto cand : kFormTypes) {
+						if (up == cand) {
+							known = true;
+							break;
+						}
+					}
+					if (!known) {
+						const auto sug = SuggestKey(ftv.AsString(), kFormTypes);
+						if (!sug.empty()) {
+							REX::WARN("[recx] {} {}/{}/{}: '{}' not-word - did you mean '{}'?", a_file, at, k, i, ftv.AsString(), sug);
+						} else {
+							REX::WARN("[recx] {} {}/{}/{}: '{}' not-word", a_file, at, k, i, ftv.AsString());
+						}
+						continue;
+					}
+					out.formTypesUpper.insert(up);
+				}
+			} else {
+				WarnUnknownKey(a_file, at, k, kCondKeys);
+			}
+		}
+
+		if (!out.hasExplicitWhen) {
+			if (out.keyword.has_value()) {
+				out.when = MatchWhen::kHasKeyword;
+			} else if (!out.mods.empty()) {
+				out.when = MatchWhen::kFitted;
+			} else {
+				out.when = MatchWhen::kAlways;
+			}
+		}
+		if ((out.when == MatchWhen::kHasKeyword || out.when == MatchWhen::kMissingKeyword) && !out.keyword.has_value()) {
+			REX::WARN("[recx] {} {}: keyword missing for when={}", a_file, at, MatchWhenName(out.when));
+			return std::nullopt;
+		}
+		if ((out.when == MatchWhen::kFitted || out.when == MatchWhen::kNotFitted) && out.mods.empty()) {
+			REX::WARN("[recx] {} {}: mod missing for when={}", a_file, at, MatchWhenName(out.when));
+			return std::nullopt;
+		}
+		return out;
+	}
+
+	std::optional<std::vector<ParsedSwapItem>> ParseSwapsBlock(
+		const json_min::Value& a_val,
+		std::string_view       a_file,
+		std::string_view       a_entryAt,
+		std::string_view       a_blockKey)
+	{
+		if (!a_val.IsArray()) {
+			REX::WARN("[recx] {} {}: '{}' not-list", a_file, a_entryAt, a_blockKey);
+			return std::nullopt;
+		}
+		const std::string at = std::string(a_entryAt) + "/" + std::string(a_blockKey);
+		static const std::vector<std::string_view> kSwapKeys{ "from", "to", "toFirstPerson" };
+
+		std::vector<ParsedSwapItem> out;
+		const auto&                 arr = a_val.AsArray();
+		for (std::size_t i = 0; i < arr.size(); ++i) {
+			const auto& item = arr[i];
+			const auto  iat = at + "/" + std::to_string(i);
+			if (!item.IsObject()) {
+				REX::WARN("[recx] {} {}: not-object", a_file, iat);
+				continue;
+			}
+			ParsedSwapItem parsed;
+			for (const auto& [sk, sv] : item.AsObject().members) {
+				if (IsRecxNoteKey(sk)) {
+					continue;
+				}
+				if (IsRecxModKey(sk)) {
+					REX::WARN("[recx] {} {}: mod-key '{}' skipped", a_file, iat, sk);
+					continue;
+				}
+				if (json_min::EqualFoldASCII(sk, "from")) {
+					if (!sv.IsString() || !IsMeshPath(sv.AsString())) {
+						REX::WARN("[recx] {} {}: '{}' not-mesh", a_file, iat, sk);
+						continue;
+					}
+					parsed.from = std::string(TrimASCII(sv.AsString()));
+				} else if (json_min::EqualFoldASCII(sk, "to")) {
+					if (!sv.IsString() || !IsMeshPath(sv.AsString())) {
+						REX::WARN("[recx] {} {}: '{}' not-mesh", a_file, iat, sk);
+						continue;
+					}
+					parsed.to = std::string(TrimASCII(sv.AsString()));
+				} else if (json_min::EqualFoldASCII(sk, "toFirstPerson")) {
+					if (!sv.IsString() || !IsMeshPath(sv.AsString())) {
+						REX::WARN("[recx] {} {}: '{}' not-mesh", a_file, iat, sk);
+						continue;
+					}
+					parsed.toFirstPerson = std::string(TrimASCII(sv.AsString()));
+				} else {
+					WarnUnknownKey(a_file, iat, sk, kSwapKeys);
+				}
+			}
+			if (parsed.from.empty() || parsed.to.empty()) {
+				REX::WARN("[recx] {} {}: '{}' missing", a_file, iat, parsed.from.empty() ? "from" : "to");
+				continue;
+			}
+			out.push_back(std::move(parsed));
+		}
+		if (out.empty()) {
+			REX::WARN("[recx] {} {}: '{}' empty", a_file, a_entryAt, a_blockKey);
+			return std::nullopt;
+		}
+		return out;
+	}
+
+	template <class T>
+	struct BlockClaim
+	{
+		std::int32_t providerOrder{ 0 };
+		std::string  provider;
+		std::string  relPath;
+		std::string  relPathLower;
+		std::size_t  entryIndex{ 0 };
+		std::string  recordId;
+		T            value;
+	};
+
+	struct ResolvedOwnRecord
+	{
+		std::string                             id;
+		std::vector<BlockClaim<ParsedCondition>> condClaims;
+		std::vector<BlockClaim<std::vector<ParsedSwapItem>>> swapClaims;
+	};
+
+	template <class T>
+	const BlockClaim<T>* PickWinningClaim(
+		std::vector<BlockClaim<T>>& a_claims,
+		std::string_view            a_recordId,
+		std::string_view            a_blockName)
+	{
+		if (a_claims.empty()) {
+			return nullptr;
+		}
+		std::sort(a_claims.begin(), a_claims.end(), [](const BlockClaim<T>& a_l, const BlockClaim<T>& a_r) {
+			if (a_l.providerOrder != a_r.providerOrder) {
+				return a_l.providerOrder > a_r.providerOrder;  // later provider wins
+			}
+			if (a_l.relPathLower != a_r.relPathLower) {
+				return a_l.relPathLower < a_r.relPathLower;  // first file by path wins
+			}
+			return a_l.entryIndex < a_r.entryIndex;  // first entry wins
+		});
+
+		const auto& winner = a_claims[0];
+		for (std::size_t i = 1; i < a_claims.size(); ++i) {
+			const auto& loser = a_claims[i];
+			if (json_min::EqualFoldASCII(winner.provider, loser.provider)) {
+				REX::WARN(
+					"[recx] CONFLICT ModelSwaps '{}' block {}: {}#{} wins over {}#{}",
+					a_recordId,
+					a_blockName,
+					winner.relPath,
+					winner.entryIndex,
+					loser.relPath,
+					loser.entryIndex);
+			} else {
+				REX::INFO(
+					"[recx] ModelSwaps '{}' block {}: {}#{} ({}) wins over {}#{} ({})",
+					a_recordId,
+					a_blockName,
+					winner.relPath,
+					winner.entryIndex,
+					winner.provider,
+					loser.relPath,
+					loser.entryIndex,
+					loser.provider);
+			}
+		}
+		return &winner;
 	}
 
 	void CollectRuleModSets(RE::TESDataHandler* a_dh, CompiledRule& a_rule)
@@ -877,13 +1541,15 @@ namespace
 
 			RE::BGSMod::Container::Data data{};
 			static_cast<const RE::BGSMod::Container*>(mod)->GetData(&data);
-			for (std::uint32_t i = 0; i < data.propertyModCount; ++i) {
-				const auto& pm = data.propertyMods[i];
-				if (pm.type == RE::BGSMod::Property::TYPE::kForm && pm.data.form == a_rule.keyword) {
-					if (pm.op == RE::BGSMod::Property::OP::kRem) {
-						a_rule.keywordRemModIDs.insert(fid);
-					} else {
-						a_rule.keywordAddModIDs.insert(fid);
+			if (a_rule.keyword) {
+				for (std::uint32_t i = 0; i < data.propertyModCount; ++i) {
+					const auto& pm = data.propertyMods[i];
+					if (pm.type == RE::BGSMod::Property::TYPE::kForm && pm.data.form == a_rule.keyword) {
+						if (pm.op == RE::BGSMod::Property::OP::kRem) {
+							a_rule.keywordRemModIDs.insert(fid);
+						} else {
+							a_rule.keywordAddModIDs.insert(fid);
+						}
 					}
 				}
 			}
@@ -894,26 +1560,33 @@ namespace
 			}
 		}
 
-		// Propagate keyword adds transitively through OMOD Includes (fixed point).
-		bool changed = true;
-		while (changed) {
-			changed = false;
-			for (const auto& [parentID, children] : includes) {
-				if (a_rule.keywordAddModIDs.contains(parentID)) {
-					continue;
-				}
-				for (const auto childID : children) {
-					if (a_rule.keywordAddModIDs.contains(childID)) {
-						a_rule.keywordAddModIDs.insert(parentID);
-						changed = true;
-						break;
+		// Propagate keyword adds & fitted OMOD membership transitively through OMOD Includes (fixed point).
+		auto propagateSet = [&](std::unordered_set<RE::TESFormID>& a_set) {
+			if (a_set.empty()) {
+				return;
+			}
+			bool changed = true;
+			while (changed) {
+				changed = false;
+				for (const auto& [parentID, children] : includes) {
+					if (a_set.contains(parentID)) {
+						continue;
+					}
+					for (const auto childID : children) {
+						if (a_set.contains(childID)) {
+							a_set.insert(parentID);
+							changed = true;
+							break;
+						}
 					}
 				}
 			}
-		}
+		};
+		propagateSet(a_rule.keywordAddModIDs);
+		propagateSet(a_rule.fittedModIDs);
 	}
 
-	void LoadConfigsAndBind()
+	void LoadRecxAndBind()
 	{
 		namespace fs = std::filesystem;
 		auto* dh = RE::TESDataHandler::GetSingleton();
@@ -922,210 +1595,343 @@ namespace
 			return;
 		}
 
-		const fs::path  cfgDir = FindConfigDirectory();
+		const fs::path  pluginsDir = FindPluginsDirectory();
 		std::error_code ec;
-		if (!fs::exists(cfgDir, ec) || !fs::is_directory(cfgDir, ec)) {
-			REX::WARN("config directory not found: '{}' (0 rules loaded)", cfgDir.string());
+		if (!fs::exists(pluginsDir, ec) || !fs::is_directory(pluginsDir, ec)) {
+			REX::WARN("[recx] plugins directory not found: '{}' (0 ModelSwaps loaded)", pluginsDir.string());
 			return;
 		}
 
-		std::vector<fs::path> jsonFiles;
-		for (const auto& entry : fs::directory_iterator(cfgDir, ec)) {
-			if (!entry.is_regular_file(ec)) {
+		// Build combined plugin load-order map (full + light plugins in true load order, first stem wins).
+		std::unordered_map<std::string, std::int32_t> pluginPlace;
+		std::int32_t                                  pluginCount = 0;
+		for (const auto* file : dh->files) {
+			if (!file || !file->IsActive() || !file->filename[0]) {
 				continue;
 			}
-			if (ToLowerASCII(entry.path().extension().string()) == ".json") {
-				jsonFiles.push_back(entry.path());
+			const std::string stem = ToLowerASCII(fs::path(file->filename).stem().string());
+			pluginPlace.try_emplace(stem, pluginCount);
+			++pluginCount;
+		}
+
+		// Discover providers under Data\Plugins\<Provider>
+		std::vector<std::string> providers;
+		for (const auto& e : fs::directory_iterator(pluginsDir, ec)) {
+			if (e.is_directory(ec)) {
+				providers.push_back(e.path().filename().string());
 			}
 		}
-		std::sort(jsonFiles.begin(), jsonFiles.end(), [](const fs::path& a_l, const fs::path& a_r) {
-			return ToLowerASCII(a_l.filename().string()) < ToLowerASCII(a_r.filename().string());
+		std::sort(providers.begin(), providers.end(), [](const std::string& a_l, const std::string& a_r) {
+			return ToLowerASCII(a_l) < ToLowerASCII(a_r);
 		});
 
-		REX::INFO("scanning '{}' ({} json config file(s))", cfgDir.string(), jsonFiles.size());
+		std::vector<std::string> formless;
+		for (const auto& p : providers) {
+			if (!pluginPlace.contains(ToLowerASCII(p))) {
+				formless.push_back(p);
+			}
+		}
 
-		for (const auto& filePath : jsonFiles) {
-			std::ifstream ifs(filePath, std::ios::binary);
-			if (!ifs) {
-				REX::ERROR("failed to open config '{}'", filePath.string());
+		auto providerOrderOf = [&](const std::string& a_provider) -> std::int32_t {
+			const auto folded = ToLowerASCII(a_provider);
+			if (const auto it = pluginPlace.find(folded); it != pluginPlace.end()) {
+				return it->second;
+			}
+			for (std::size_t i = 0; i < formless.size(); ++i) {
+				if (formless[i] == a_provider) {
+					return pluginCount + static_cast<std::int32_t>(i);
+				}
+			}
+			return pluginCount;
+		};
+
+		std::unordered_map<std::string, ResolvedOwnRecord> ownRecords;
+		std::uint32_t                                      filesScanned = 0;
+		std::uint32_t                                      filesRefused = 0;
+		std::uint32_t                                      entriesRefused = 0;
+
+		static const std::vector<std::string_view> kTopKeys{ "entries", "version", "part" };
+		static const std::vector<std::string_view> kEntryKeys{ "modelSwap", "name", "version", "base", "override", "condition", "swaps" };
+
+		for (const auto& provider : providers) {
+			const auto catDirOpt = FindChildCaseFree(pluginsDir / provider, "ModelSwaps");
+			if (!catDirOpt || !fs::is_directory(*catDirOpt, ec)) {
 				continue;
 			}
-			std::ostringstream ss;
-			ss << ifs.rdbuf();
-			const std::string content = ss.str();
+			const fs::path& catDir = *catDirOpt;
 
-			json_min::Value  root;
-			std::string      err;
-			json_min::Parser parser(content);
-			if (!parser.Parse(root, err) || !root.IsObject()) {
-				REX::ERROR("failed to parse '{}': {}", filePath.filename().string(), err.empty() ? "root must be an object" : err);
-				continue;
-			}
-
-			if (const auto* dbg = root.Find("debugLog"); dbg && dbg->AsBool(false)) {
-				g_globalDebugLog = true;
-			}
-
-			const auto* rulesVal = root.Find("rules");
-			if (!rulesVal || !rulesVal->IsArray()) {
-				REX::WARN("'{}': missing 'rules' array - skipped", filePath.filename().string());
-				continue;
-			}
-
-			for (std::size_t rIdx = 0; rIdx < rulesVal->AsArray().size(); ++rIdx) {
-				const auto& rv = rulesVal->AsArray()[rIdx];
-				if (!rv.IsObject()) {
-					REX::WARN("'{}': rules[{}] is not an object - skipped", filePath.filename().string(), rIdx);
-					continue;
-				}
-
-				auto rule = std::make_unique<CompiledRule>();
-				rule->sourceFile = filePath.filename().string();
-				if (const auto* v = rv.Find("name"); v && v->IsString() && !v->AsString().empty()) {
-					rule->name = v->AsString();
-				} else {
-					rule->name = rule->sourceFile + "#rule" + std::to_string(rIdx);
-				}
-
-				if (const auto* v = rv.Find("when"); v && v->IsString()) {
-					const auto w = ToLowerASCII(v->AsString());
-					if (w == "missingkeyword") {
-						rule->when = MatchWhen::kMissingKeyword;
-					} else if (w == "haskeyword") {
-						rule->when = MatchWhen::kHasKeyword;
-					} else {
-						REX::WARN("rule '{}': unknown 'when' value '{}' - skipped", rule->name, v->AsString());
-						continue;
-					}
-				}
-
-				const auto* kwVal = rv.Find("keyword");
-				if (!kwVal || !kwVal->IsString() || kwVal->AsString().empty()) {
-					REX::WARN("rule '{}': missing 'keyword' - skipped", rule->name);
-					continue;
-				}
-				rule->keyword = ResolveKeyword(dh, kwVal->AsString());
-				if (!rule->keyword) {
-					REX::WARN("rule '{}': keyword '{}' not found in load order - rule skipped", rule->name, kwVal->AsString());
-					continue;
-				}
-
-				if (const auto* apVal = rv.Find("requireAttachPoint"); apVal && apVal->IsString() && !apVal->AsString().empty()) {
-					rule->requireAttachPoint = ResolveKeyword(dh, apVal->AsString());
-					if (!rule->requireAttachPoint) {
-						REX::WARN("rule '{}': requireAttachPoint '{}' not found - rule skipped", rule->name, apVal->AsString());
-						continue;
-					}
-				}
-
-				if (const auto* pVal = rv.Find("priority"); pVal && pVal->IsNumber()) {
-					rule->priority = static_cast<std::int32_t>(pVal->AsInt(0));
-				}
-				if (const auto* dVal = rv.Find("debugLog"); dVal && dVal->IsBool()) {
-					rule->debugLog = dVal->AsBool(false);
-				}
-
-				if (const auto* plVal = rv.Find("plugins"); plVal && plVal->IsArray()) {
-					for (const auto& pv : plVal->AsArray()) {
-						if (pv.IsString() && !pv.AsString().empty()) {
-							rule->pluginFilterLower.push_back(ToLowerASCII(pv.AsString()));
+			// Scan direct .recx files + 1-level direct subfolders (recx 1.3).
+			std::vector<fs::path> recxFiles;
+			for (const auto& e : fs::directory_iterator(catDir, ec)) {
+				if (e.is_regular_file(ec) && json_min::EqualFoldASCII(e.path().extension().string(), ".recx")) {
+					recxFiles.push_back(e.path());
+				} else if (e.is_directory(ec)) {
+					for (const auto& sub : fs::directory_iterator(e.path(), ec)) {
+						if (sub.is_regular_file(ec) && json_min::EqualFoldASCII(sub.path().extension().string(), ".recx")) {
+							recxFiles.push_back(sub.path());
 						}
 					}
 				}
+			}
+			std::sort(recxFiles.begin(), recxFiles.end(), [](const fs::path& a_l, const fs::path& a_r) {
+				return ToLowerASCII(a_l.string()) < ToLowerASCII(a_r.string());
+			});
 
-				if (const auto* ftVal = rv.Find("formTypes"); ftVal && ftVal->IsArray()) {
-					for (const auto& ft : ftVal->AsArray()) {
-						if (ft.IsString() && !ft.AsString().empty()) {
-							rule->formTypeFilterUpper.insert(ToUpperASCII(ft.AsString()));
-						}
+			const std::int32_t pOrder = providerOrderOf(provider);
+			for (const auto& filePath : recxFiles) {
+				++filesScanned;
+				std::string relPath = "Data/Plugins/" + provider + "/" +
+									  fs::relative(filePath, pluginsDir / provider, ec).generic_string();
+				const std::string relPathLower = ToLowerASCII(relPath);
+
+				json_min::Value doc;
+				std::string     refusal, err;
+				if (!json_min::ReadRecxFile(filePath, doc, refusal, err)) {
+					REX::WARN("[recx] refused '{}' ({}): {}", relPath, refusal, err);
+					++filesRefused;
+					continue;
+				}
+				WarnDuplicateKeys(doc, relPath, "");
+				for (const auto& [k, _] : doc.AsObject().members) {
+					if (IsRecxNoteKey(k)) {
+						continue;
+					}
+					if (!json_min::EqualFoldASCII(k, "entries") &&
+						!json_min::EqualFoldASCII(k, "version") &&
+						!json_min::EqualFoldASCII(k, "part")) {
+						WarnUnknownKey(relPath, "/", k, kTopKeys);
 					}
 				}
 
-				if (const auto* fmVal = rv.Find("forms"); fmVal && fmVal->IsArray()) {
-					for (const auto& fv : fmVal->AsArray()) {
-						if (!fv.IsString()) {
+				const auto* entriesPair = doc.FindEntryCI("entries");
+				if (!entriesPair && doc.FindCI("part") != nullptr) {
+					continue;  // 1.8 part file (read only through an entry's `base`)
+				}
+				if (!entriesPair || !entriesPair->second.IsArray()) {
+					REX::WARN("[recx] refused '{}' (no-entries)", relPath);
+					++filesRefused;
+					continue;
+				}
+
+				const auto& entries = entriesPair->second.AsArray();
+				for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+					const std::string entryAt = "/" + entriesPair->first + "/" + std::to_string(idx);
+					if (!entries[idx].IsObject()) {
+						REX::WARN("[recx] refused '{}'#{} (not-object)", relPath, idx);
+						++entriesRefused;
+						continue;
+					}
+
+					std::unordered_set<std::string> seenParts;
+					const json_min::Value           entry = ExpandBaseParts(entries[idx], filePath, catDir, relPath, entryAt, 0, seenParts);
+
+					std::string                                ownId;
+					bool                                       hasId = false;
+					std::optional<ParsedCondition>             parsedCond;
+					std::optional<std::vector<ParsedSwapItem>> parsedSwaps;
+
+					for (const auto& [k, v] : entry.AsObject().members) {
+						if (IsRecxNoteKey(k) || json_min::EqualFoldASCII(k, "version") ||
+							json_min::EqualFoldASCII(k, "name") || json_min::EqualFoldASCII(k, "override")) {
 							continue;
 						}
-						std::string   plug;
-						RE::TESFormID rawID = 0;
-						if (ParsePluginFormSpec(fv.AsString(), plug, rawID)) {
-							if (const auto resolved = dh->LookupFormID(rawID, plug); resolved != 0) {
-								rule->formFilter.insert(resolved);
-							} else {
-								REX::WARN("rule '{}': form '{}' not found", rule->name, fv.AsString());
+						if (IsRecxModKey(k)) {
+							REX::WARN("[recx] {} {}: mod-key '{}' skipped", relPath, entryAt, k);
+							continue;
+						}
+						if (json_min::EqualFoldASCII(k, "modelSwap")) {
+							if (v.IsString()) {
+								const auto trimmed = TrimASCII(v.AsString());
+								if (!trimmed.empty()) {
+									ownId = std::string(trimmed);
+									hasId = true;
+								}
 							}
-						}
-					}
-				}
-
-				const auto* swVal = rv.Find("swaps");
-				if (!swVal || !swVal->IsArray() || swVal->AsArray().empty()) {
-					REX::WARN("rule '{}': missing or empty 'swaps' array - skipped", rule->name);
-					continue;
-				}
-
-				for (const auto& sv : swVal->AsArray()) {
-					if (!sv.IsObject()) {
-						continue;
-					}
-					const auto* fromVal = sv.Find("from");
-					const auto* toVal = sv.Find("to");
-					if (!fromVal || !fromVal->IsString() || !toVal || !toVal->IsString()) {
-						REX::WARN("rule '{}': swap entry missing 'from' or 'to'", rule->name);
-						continue;
-					}
-
-					SwapDef def;
-					def.fromDisplay = CleanModelPath(fromVal->AsString());
-					def.fromNorm = ToLowerASCII(def.fromDisplay);
-					def.to = CleanModelPath(toVal->AsString());
-					if (def.fromNorm.empty() || def.to.empty()) {
-						continue;
-					}
-					if (!ModelExistsInDB(def.to.c_str())) {
-						REX::WARN("rule '{}': target mesh '{}' missing from Data/BA2 - swap skipped", rule->name, def.to);
-						continue;
-					}
-
-					const std::string orig1st = InsertFirstPersonSuffix(def.fromDisplay);
-					const std::string to1st = InsertFirstPersonSuffix(def.to);
-					def.origHasFirstPerson = ModelExistsInDB(orig1st.c_str());
-					def.toHasFirstPerson = ModelExistsInDB(to1st.c_str());
-
-					if (const auto* fpVal = sv.Find("toFirstPerson"); fpVal && fpVal->IsString() && !fpVal->AsString().empty()) {
-						const auto cleaned = CleanModelPath(fpVal->AsString());
-						if (ModelExistsInDB(cleaned.c_str())) {
-							def.toFirstPersonExplicit = cleaned;
-							def.hasExplicitFirstPerson = true;
+						} else if (json_min::EqualFoldASCII(k, "condition")) {
+							parsedCond = ParseConditionBlock(v, relPath, entryAt, k);
+						} else if (json_min::EqualFoldASCII(k, "swaps")) {
+							parsedSwaps = ParseSwapsBlock(v, relPath, entryAt, k);
 						} else {
-							REX::WARN("rule '{}': explicit toFirstPerson '{}' missing from Data/BA2 - ignored", rule->name, cleaned);
+							WarnUnknownKey(relPath, entryAt, k, kEntryKeys);
 						}
 					}
 
-					rule->swaps.push_back(std::move(def));
-				}
+					if (!hasId) {
+						REX::WARN("[recx] refused '{}'#{} (keys: missing or blank modelSwap id)", relPath, idx);
+						++entriesRefused;
+						continue;
+					}
 
-				if (rule->swaps.empty()) {
-					REX::WARN("rule '{}': 0 valid swap entries after existence checks - skipped", rule->name);
+					const auto foldedId = ToLowerASCII(ownId);
+					auto&      rec = ownRecords[foldedId];
+					if (rec.id.empty()) {
+						rec.id = ownId;
+					}
+					if (parsedCond.has_value()) {
+						rec.condClaims.push_back(BlockClaim<ParsedCondition>{
+							pOrder, provider, relPath, relPathLower, idx, ownId, std::move(*parsedCond) });
+					}
+					if (parsedSwaps.has_value()) {
+						rec.swapClaims.push_back(BlockClaim<std::vector<ParsedSwapItem>>{
+							pOrder, provider, relPath, relPathLower, idx, ownId, std::move(*parsedSwaps) });
+					}
+				}
+			}
+		}
+
+		REX::INFO(
+			"[recx] ModelSwaps: {} file(s) scanned ({} refused, {} entries refused), {} record(s)",
+			filesScanned,
+			filesRefused,
+			entriesRefused,
+			ownRecords.size());
+
+		// Resolve winners block-by-block in deterministic ID order and compile active rules.
+		std::vector<std::string> sortedIds;
+		sortedIds.reserve(ownRecords.size());
+		for (const auto& [foldedId, _] : ownRecords) {
+			sortedIds.push_back(foldedId);
+		}
+		std::sort(sortedIds.begin(), sortedIds.end());
+
+		for (const auto& foldedId : sortedIds) {
+			auto&       rec = ownRecords[foldedId];
+			const auto* winCond = PickWinningClaim(rec.condClaims, rec.id, "condition");
+			const auto* winSwaps = PickWinningClaim(rec.swapClaims, rec.id, "swaps");
+
+			if (!winSwaps) {
+				REX::WARN("[recx] ModelSwaps '{}': no valid 'swaps' block - skipped", rec.id);
+				continue;
+			}
+
+			ParsedCondition cond{};
+			if (winCond) {
+				cond = winCond->value;
+			}
+			if (!cond.enabled) {
+				REX::INFO(
+					"[recx] ModelSwaps '{}': disabled by {}#{}",
+					rec.id,
+					winCond ? winCond->relPath : "",
+					winCond ? winCond->entryIndex : 0);
+				continue;
+			}
+
+			auto rule = std::make_unique<CompiledRule>();
+			rule->id = winCond ? winCond->recordId : winSwaps->recordId;
+			rule->when = cond.when;
+			rule->priority = cond.priority;
+			rule->debugLog = cond.debugLog;
+			rule->providerOrder = winCond ? std::max(winCond->providerOrder, winSwaps->providerOrder) : winSwaps->providerOrder;
+			rule->tieBreakPathLower = winSwaps->relPathLower;
+			rule->sourceSummary = winCond
+				? (winCond->relPath + "#" + std::to_string(winCond->entryIndex) + " + " + winSwaps->relPath + "#" + std::to_string(winSwaps->entryIndex))
+				: (winSwaps->relPath + "#" + std::to_string(winSwaps->entryIndex));
+
+			if (cond.when == MatchWhen::kHasKeyword || cond.when == MatchWhen::kMissingKeyword) {
+				rule->keyword = ResolveRecxForm<RE::BGSKeyword>(dh, *cond.keyword);
+				if (!rule->keyword) {
+					REX::WARN(
+						"[recx] ModelSwaps '{}': keyword '{}|0x{:08X}' not found in load order - skipped",
+						rule->id,
+						cond.keyword->plugin,
+						cond.keyword->localID);
 					continue;
 				}
-
-				CollectRuleModSets(dh, *rule);
-				REX::INFO(
-					"rule '{}' [{}] when={} kw={:08X} ('{}') prio={} swaps={} kwAddMods={} kwRemMods={} apMods={}",
-					rule->name,
-					rule->sourceFile,
-					rule->when == MatchWhen::kMissingKeyword ? "missingKeyword" : "hasKeyword",
-					rule->keyword->GetFormID(),
-					rule->keyword->formEditorID.c_str(),
-					rule->priority,
-					rule->swaps.size(),
-					rule->keywordAddModIDs.size(),
-					rule->keywordRemModIDs.size(),
-					rule->attachPointModIDs.size());
-
-				g_rules.push_back(std::move(rule));
 			}
+
+			if (cond.when == MatchWhen::kFitted || cond.when == MatchWhen::kNotFitted) {
+				for (const auto& mref : cond.mods) {
+					if (const auto fid = ResolveRecxFormID(dh, mref); fid != 0) {
+						rule->fittedModIDs.insert(fid);
+					} else {
+						REX::WARN(
+							"[recx] ModelSwaps '{}': mod '{}|0x{:08X}' not found in load order",
+							rule->id,
+							mref.plugin,
+							mref.localID);
+					}
+				}
+				if (rule->fittedModIDs.empty()) {
+					REX::WARN("[recx] ModelSwaps '{}': 0 resolved mods for when={} - skipped", rule->id, MatchWhenName(cond.when));
+					continue;
+				}
+			}
+
+			if (cond.requireAttachPoint.has_value()) {
+				rule->requireAttachPoint = ResolveRecxForm<RE::BGSKeyword>(dh, *cond.requireAttachPoint);
+				if (!rule->requireAttachPoint) {
+					REX::WARN(
+						"[recx] ModelSwaps '{}': requireAttachPoint '{}|0x{:08X}' not found - skipped",
+						rule->id,
+						cond.requireAttachPoint->plugin,
+						cond.requireAttachPoint->localID);
+					continue;
+				}
+			}
+
+			rule->pluginFilterLower = std::move(cond.pluginsLower);
+			rule->formTypeFilterUpper = std::move(cond.formTypesUpper);
+			for (const auto& fref : cond.forms) {
+				if (const auto fid = ResolveRecxFormID(dh, fref); fid != 0) {
+					rule->formFilter.insert(fid);
+				} else {
+					REX::WARN(
+						"[recx] ModelSwaps '{}': filter form '{}|0x{:08X}' not found",
+						rule->id,
+						fref.plugin,
+						fref.localID);
+				}
+			}
+
+			for (const auto& item : winSwaps->value) {
+				SwapDef def;
+				def.fromDisplay = CleanModelPath(item.from);
+				def.fromNorm = ToLowerASCII(def.fromDisplay);
+				def.to = CleanModelPath(item.to);
+				if (def.fromNorm.empty() || def.to.empty()) {
+					continue;
+				}
+				if (!ModelExistsInDB(def.to.c_str())) {
+					REX::WARN("[recx] ModelSwaps '{}': target mesh '{}' missing from Data/BA2 - swap skipped", rule->id, def.to);
+					continue;
+				}
+				const std::string orig1st = InsertFirstPersonSuffix(def.fromDisplay);
+				const std::string to1st = InsertFirstPersonSuffix(def.to);
+				def.origHasFirstPerson = ModelExistsInDB(orig1st.c_str());
+				def.toHasFirstPerson = ModelExistsInDB(to1st.c_str());
+				if (!item.toFirstPerson.empty()) {
+					const auto cleaned = CleanModelPath(item.toFirstPerson);
+					if (ModelExistsInDB(cleaned.c_str())) {
+						def.toFirstPersonExplicit = cleaned;
+						def.hasExplicitFirstPerson = true;
+					} else {
+						REX::WARN("[recx] ModelSwaps '{}': explicit toFirstPerson '{}' missing from Data/BA2 - ignored", rule->id, cleaned);
+					}
+				}
+				rule->swaps.push_back(std::move(def));
+			}
+
+			if (rule->swaps.empty()) {
+				REX::WARN("[recx] ModelSwaps '{}': 0 valid swap entries after mesh existence checks - skipped", rule->id);
+				continue;
+			}
+
+			CollectRuleModSets(dh, *rule);
+			REX::INFO(
+				"modelSwap '{}' [{}] when={} prio={} order={} swaps={} kw={:08X} kwAddMods={} fittedMods={} apMods={}",
+				rule->id,
+				rule->sourceSummary,
+				MatchWhenName(rule->when),
+				rule->priority,
+				rule->providerOrder,
+				rule->swaps.size(),
+				rule->keyword ? rule->keyword->GetFormID() : 0u,
+				rule->keywordAddModIDs.size(),
+				rule->fittedModIDs.size(),
+				rule->attachPointModIDs.size());
+
+			g_rules.push_back(std::move(rule));
 		}
 
 		// Index all rule swaps by normalized 'from' path for O(N) binding across every supported form type.
@@ -1172,10 +1978,8 @@ namespace
 			}
 		};
 
-		// Bind OMOD attachments (Power Armor, Armor, Weapons, Robots, etc.)
 		bindDirectFormType.operator()<Mod>("OMOD");
 
-		// Bind ARMO ground/world models (MOD2 male/default + MOD4 female)
 		for (const auto* armo : dh->GetFormArray<RE::TESObjectARMO>()) {
 			if (!armo) {
 				continue;
@@ -1184,7 +1988,6 @@ namespace
 			tryBindModel(armo, "ARMO", &armo->worldModel[1]);
 		}
 
-		// Bind WEAP base world model + optional 1st-person base model
 		for (const auto* weap : dh->GetFormArray<RE::TESObjectWEAP>()) {
 			if (!weap) {
 				continue;
@@ -1195,7 +1998,6 @@ namespace
 			}
 		}
 
-		// Bind all other TESModel / BGSModelMaterialSwap-derived form types
 		bindDirectFormType.operator()<RE::TESObjectMISC>("MISC");
 		bindDirectFormType.operator()<RE::TESKey>("KEYM");
 		bindDirectFormType.operator()<RE::AlchemyItem>("ALCH");
@@ -1207,10 +2009,16 @@ namespace
 		bindDirectFormType.operator()<RE::TESFurniture>("FURN");
 		bindDirectFormType.operator()<RE::TESObjectCONT>("CONT");
 
-		// Sort each bound model's rules by priority descending (stable to preserve config order on ties).
+		// Sort each bound model's rules: priority descending, then later .recx provider, then path order.
 		for (auto& [key, vec] : g_boundTable) {
 			std::stable_sort(vec.begin(), vec.end(), [](const BoundSwap& a_l, const BoundSwap& a_r) {
-				return a_l.rule->priority > a_r.rule->priority;
+				if (a_l.rule->priority != a_r.rule->priority) {
+					return a_l.rule->priority > a_r.rule->priority;
+				}
+				if (a_l.rule->providerOrder != a_r.rule->providerOrder) {
+					return a_l.rule->providerOrder > a_r.rule->providerOrder;
+				}
+				return a_l.rule->tieBreakPathLower < a_r.rule->tieBreakPathLower;
 			});
 		}
 
@@ -1248,16 +2056,16 @@ namespace
 				const auto cnt = bindCounts[&sw];
 				if (cnt == 0) {
 					REX::WARN(
-						"  [UNBOUND] rule='{}' '{}' -> '{}' (1st: orig={} to={}) bound 0 forms",
-						rulePtr->name,
+						"  [UNBOUND] modelSwap='{}' '{}' -> '{}' (1st: orig={} to={}) bound 0 forms",
+						rulePtr->id,
 						sw.fromDisplay,
 						sw.to,
 						sw.origHasFirstPerson,
 						sw.toHasFirstPerson);
 				} else {
 					REX::INFO(
-						"  [bound] rule='{}' '{}' -> '{}' (1st: orig={} to={} explicit={}) bindings={}",
-						rulePtr->name,
+						"  [bound] modelSwap='{}' '{}' -> '{}' (1st: orig={} to={} explicit={}) bindings={}",
+						rulePtr->id,
 						sw.fromDisplay,
 						sw.to,
 						sw.origHasFirstPerson,
@@ -1269,12 +2077,11 @@ namespace
 		}
 
 		REX::INFO(
-			"ready: {} rule(s), {} bound model(s) ({} total bindings), {} live GetModel vtable(s) hooked, debugLog={}",
+			"ready: {} modelSwap record(s), {} bound model(s) ({} total bindings), {} live GetModel vtable(s) hooked",
 			g_rules.size(),
 			g_boundTable.size(),
 			totalBindings,
-			g_vptrOriginals.size(),
-			g_globalDebugLog);
+			g_vptrOriginals.size());
 	}
 
 	// ------------------------------------------------------------------ F4SE messaging
@@ -1283,7 +2090,7 @@ namespace
 		switch (a_msg->type) {
 		case F4SE::MessagingInterface::kGameDataReady:
 			if (a_msg->data && !g_ready.load(std::memory_order_relaxed)) {
-				LoadConfigsAndBind();
+				LoadRecxAndBind();
 			}
 			break;
 		case F4SE::MessagingInterface::kPreLoadGame:
@@ -1304,7 +2111,7 @@ namespace
 F4SE_PLUGIN_VERSION = []() noexcept {
 	F4SE::PluginVersionData data{};
 	data.PluginName("ModelSwap");
-	data.PluginVersion({ 1, 0, 0, 0 });
+	data.PluginVersion({ 1, 1, 0, 0 });
 	data.AuthorName("Project Aegis");
 	data.UsesAddressLibrary(true);
 	data.IsLayoutDependent(true);
@@ -1325,6 +2132,6 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 		REX::ERROR("could not register for F4SE messages");
 		return false;
 	}
-	REX::INFO("loaded; waiting for game data");
+	REX::INFO("loaded; waiting for game data (.recx ModelSwaps reader)");
 	return true;
 }

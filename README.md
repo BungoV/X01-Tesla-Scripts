@@ -10,11 +10,12 @@ Native F4SE plugins (CommonLibF4, Fallout 4 v1.11.240) replacing the legacy Papy
   - Melee retaliation, impact landing wave, disintegration/ragdoll, piece glow VFX with instant unequip detach, and parked Power Armor frame piece VFX.
 - **`PowerArmorFrameModding/`** (`PowerArmorFrameModding.dll`):
   - Native Power Armor frame paint injection (faction, location, and world-frame rules), F4SE co-save persistence, workbench playability gating, and live parked-frame material swap sync.
-- **`ModelSwap/`** (`ModelSwap.dll` + `Data/F4SE/Plugins/ModelSwap/*.json`):
-  - General, data-driven Fallout 76-style native model swapper for Fallout 4 driven by per-mod drop-in JSON rules.
-  - Supports OMOD attachments (`OMOD`), armor & Power Armor (`ARMO`), weapons (`WEAP`), consumables (`ALCH`), ammo (`AMMO`), misc/keys (`MISC`/`KEYM`), books/notes (`BOOK`/`NOTE`), statics/activators/furniture/containers (`STAT`/`ACTI`/`FURN`/`CONT`).
-  - Evaluates item keyword presence (`missingKeyword` / `hasKeyword`) across worn 3rd-person and 1st-person attachments, parked Power Armor frames, live Workbench previews, dropped/placed world objects, and Pip-Boy / inventory 3D previews.
-  - Ships `ModelSwap/X01Remastered.json` pairing the remastered X-01 models with their `X01Legacy_*` equivalents when a piece lacks `Keyword_PowerArmor_X01_Remastered` (keeping third-party and vanilla X-01 paint mods compatible).
+- **`ModelSwap/`** (`ModelSwap.dll` + `Data/Plugins/<Provider>/ModelSwaps/*.recx`):
+  - General, `.recx`-driven (spec 1.12, `ModelSwaps` / `modelSwap` own-record type) Fallout 76-style native model swapper for Fallout 4.
+  - Supports block-by-block provider load-order merging (`condition` and `swaps`), `base` part files, keyword triggers (`missingKeyword` / `hasKeyword`), fitted OMOD triggers (`fitted` / `notFitted`), and unconditional (`always`) swaps.
+  - Binds OMOD attachments (`OMOD`), armor & Power Armor (`ARMO`), weapons (`WEAP`), consumables (`ALCH`), ammo (`AMMO`), misc/keys (`MISC`/`KEYM`), books/notes (`BOOK`/`NOTE`), statics/activators/furniture/containers (`STAT`/`ACTI`/`FURN`/`CONT`).
+  - Covers worn 3rd-person and 1st-person attachments, parked Power Armor frames, live Workbench previews, dropped/placed world objects, and Pip-Boy / inventory 3D previews.
+  - Ships `ModelSwap/X01_Legacy_Fallback.recx` (installed to `Data/Plugins/X01Remastered/ModelSwaps/X01_Legacy_Fallback.recx`) pairing the remastered X-01 models with their `X01Legacy_*` equivalents when a piece lacks `X01Remastered.esp|0x00002444` (`Keyword_PowerArmor_X01_Remastered`).
 
 ## Building
 

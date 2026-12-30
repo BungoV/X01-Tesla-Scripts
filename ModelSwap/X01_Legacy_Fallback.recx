@@ -1,12 +1,14 @@
 {
-  "schemaVersion": 1,
-  "debugLog": false,
-  "rules": [
+  "version": "1.12",
+  "entries": [
     {
       "name": "X01_Legacy_Fallback",
-      "when": "missingKeyword",
-      "keyword": "Keyword_PowerArmor_X01_Remastered",
-      "priority": 0,
+      "modelSwap": "X01Remastered.X01_Legacy_Fallback",
+      "condition": {
+        "when": "missingKeyword",
+        "keyword": "X01Remastered.esp|0x00002444",
+        "priority": 0
+      },
       "swaps": [
         {
           "from": "Actors\\PowerArmor\\X01\\X01_Torso.nif",

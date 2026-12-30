@@ -1,22 +1,113 @@
 #pragma once
 
-// Minimal self-contained RFC-8259 JSON parser (with // and /* */ comment support).
+// Self-contained RFC-8259 JSON parser with .recx extensions:
+//   - UTF-8 BOM stripping
+//   - // line comments and /* */ block comments (unterminated block comment refused)
+//   - Single trailing comma before ']' or '}'
+//   - Lone UTF-16 surrogate escapes refused ('bad-escape')
+//   - Duplicate object keys (ASCII case-free): first wins, later spellings recorded in dupKeys
+//   - File-level .recx prechecks: 1 MiB cap ('too-large'), 'empty', 'not-object', 'binary'
 // Avoids external dependencies so X01TeslaScripts builds offline with CommonLibF4 only.
 
 #include <charconv>
 #include <cstdint>
-#include <map>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace json_min
 {
+	inline std::string FoldASCII(std::string_view a_sv)
+	{
+		std::string out;
+		out.reserve(a_sv.size());
+		for (unsigned char c : a_sv) {
+			if (c >= 'A' && c <= 'Z') {
+				out.push_back(static_cast<char>(c - 'A' + 'a'));
+			} else {
+				out.push_back(static_cast<char>(c));
+			}
+		}
+		return out;
+	}
+
+	inline bool EqualFoldASCII(std::string_view a_l, std::string_view a_r) noexcept
+	{
+		if (a_l.size() != a_r.size()) {
+			return false;
+		}
+		for (std::size_t i = 0; i < a_l.size(); ++i) {
+			unsigned char cl = static_cast<unsigned char>(a_l[i]);
+			unsigned char cr = static_cast<unsigned char>(a_r[i]);
+			if (cl >= 'A' && cl <= 'Z') {
+				cl = static_cast<unsigned char>(cl - 'A' + 'a');
+			}
+			if (cr >= 'A' && cr <= 'Z') {
+				cr = static_cast<unsigned char>(cr - 'A' + 'a');
+			}
+			if (cl != cr) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	struct Value
 	{
 		using Array = std::vector<Value>;
-		using Object = std::map<std::string, Value, std::less<>>;
+		struct Object
+		{
+			std::vector<std::pair<std::string, Value>> members;
+			std::vector<std::string>                   dupKeys;
+
+			[[nodiscard]] const Value* FindCI(std::string_view a_key) const noexcept
+			{
+				for (const auto& [k, v] : members) {
+					if (EqualFoldASCII(k, a_key)) {
+						return &v;
+					}
+				}
+				return nullptr;
+			}
+
+			[[nodiscard]] Value* FindMutCI(std::string_view a_key) noexcept
+			{
+				for (auto& [k, v] : members) {
+					if (EqualFoldASCII(k, a_key)) {
+						return &v;
+					}
+				}
+				return nullptr;
+			}
+
+			[[nodiscard]] const std::pair<std::string, Value>* FindEntryCI(std::string_view a_key) const noexcept
+			{
+				for (const auto& kv : members) {
+					if (EqualFoldASCII(kv.first, a_key)) {
+						return &kv;
+					}
+				}
+				return nullptr;
+			}
+
+			void SetOrReplaceCI(std::string a_key, Value a_val)
+			{
+				for (auto& [k, v] : members) {
+					if (EqualFoldASCII(k, a_key)) {
+						k = std::move(a_key);
+						v = std::move(a_val);
+						return;
+					}
+				}
+				members.emplace_back(std::move(a_key), std::move(a_val));
+			}
+		};
+
 		using Storage = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object>;
 
 		Storage data{ nullptr };
@@ -47,19 +138,73 @@ namespace json_min
 			return a_default;
 		}
 		[[nodiscard]] const std::string& AsString() const { return std::get<std::string>(data); }
-		[[nodiscard]] const Array& AsArray() const { return std::get<Array>(data); }
-		[[nodiscard]] const Object& AsObject() const { return std::get<Object>(data); }
+		[[nodiscard]] const Array&       AsArray() const { return std::get<Array>(data); }
+		[[nodiscard]] const Object&      AsObject() const { return std::get<Object>(data); }
+		[[nodiscard]] Object&            AsObjectMut() { return std::get<Object>(data); }
 
-		[[nodiscard]] const Value* Find(std::string_view a_key) const noexcept
+		[[nodiscard]] const Value* FindCI(std::string_view a_key) const noexcept
 		{
-			if (!IsObject()) {
-				return nullptr;
-			}
-			const auto& obj = std::get<Object>(data);
-			const auto  it = obj.find(a_key);
-			return it != obj.end() ? &it->second : nullptr;
+			return IsObject() ? std::get<Object>(data).FindCI(a_key) : nullptr;
+		}
+
+		[[nodiscard]] const std::pair<std::string, Value>* FindEntryCI(std::string_view a_key) const noexcept
+		{
+			return IsObject() ? std::get<Object>(data).FindEntryCI(a_key) : nullptr;
 		}
 	};
+
+	inline bool IsValidUTF8(std::string_view a_bytes) noexcept
+	{
+		std::size_t i = 0;
+		const auto  n = a_bytes.size();
+		while (i < n) {
+			const unsigned char b0 = static_cast<unsigned char>(a_bytes[i]);
+			if (b0 <= 0x7F) {
+				++i;
+			} else if (b0 >= 0xC2 && b0 <= 0xDF) {
+				if (i + 1 >= n || (static_cast<unsigned char>(a_bytes[i + 1]) & 0xC0) != 0x80) {
+					return false;
+				}
+				i += 2;
+			} else if (b0 >= 0xE0 && b0 <= 0xEF) {
+				if (i + 2 >= n) {
+					return false;
+				}
+				const unsigned char b1 = static_cast<unsigned char>(a_bytes[i + 1]);
+				const unsigned char b2 = static_cast<unsigned char>(a_bytes[i + 2]);
+				if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+					return false;
+				}
+				if (b0 == 0xE0 && b1 < 0xA0) {
+					return false;
+				}
+				if (b0 == 0xED && b1 >= 0xA0) {
+					return false;  // UTF-16 surrogate code points invalid in UTF-8
+				}
+				i += 3;
+			} else if (b0 >= 0xF0 && b0 <= 0xF4) {
+				if (i + 3 >= n) {
+					return false;
+				}
+				const unsigned char b1 = static_cast<unsigned char>(a_bytes[i + 1]);
+				const unsigned char b2 = static_cast<unsigned char>(a_bytes[i + 2]);
+				const unsigned char b3 = static_cast<unsigned char>(a_bytes[i + 3]);
+				if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+					return false;
+				}
+				if (b0 == 0xF0 && b1 < 0x90) {
+					return false;
+				}
+				if (b0 == 0xF4 && b1 >= 0x90) {
+					return false;
+				}
+				i += 4;
+			} else {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	class Parser
 	{
@@ -68,7 +213,7 @@ namespace json_min
 			src_(a_src)
 		{}
 
-		bool Parse(Value& a_out, std::string& a_err)
+		bool Parse(Value& a_out, std::string& a_refusalWord, std::string& a_err)
 		{
 			// Strip UTF-8 BOM if present
 			if (src_.size() >= 3 &&
@@ -77,14 +222,45 @@ namespace json_min
 				static_cast<unsigned char>(src_[2]) == 0xBF) {
 				pos_ = 3;
 			}
-			SkipWS();
-			if (!ParseValue(a_out, 0)) {
+			if (!SkipWS()) {
+				a_refusalWord = refusal_.empty() ? "malformed" : refusal_;
 				a_err = err_;
 				return false;
 			}
-			SkipWS();
+			if (pos_ >= src_.size()) {
+				a_refusalWord = "empty";
+				a_err = "empty file";
+				return false;
+			}
+			const char first = Peek();
+			if (first == '[') {
+				a_refusalWord = "not-object";
+				a_err = "top-level bare list is refused in .recx";
+				return false;
+			}
+			if (first != '{') {
+				a_refusalWord = "binary";
+				a_err = "first byte is not '{' (not the JSON generation)";
+				return false;
+			}
+			if (!IsValidUTF8(src_.substr(pos_))) {
+				a_refusalWord = "malformed";
+				a_err = "invalid UTF-8 byte sequence";
+				return false;
+			}
+			if (!ParseValue(a_out, 0)) {
+				a_refusalWord = refusal_.empty() ? "malformed" : refusal_;
+				a_err = err_;
+				return false;
+			}
+			if (!SkipWS()) {
+				a_refusalWord = refusal_.empty() ? "malformed" : refusal_;
+				a_err = err_;
+				return false;
+			}
 			if (pos_ != src_.size()) {
-				SetErr("unexpected trailing tokens after root JSON value");
+				SetErr("unexpected trailing tokens after root JSON object");
+				a_refusalWord = "malformed";
 				a_err = err_;
 				return false;
 			}
@@ -94,10 +270,11 @@ namespace json_min
 	private:
 		static constexpr int kMaxDepth = 64;
 
-		void SetErr(std::string_view a_msg)
+		void SetErr(std::string_view a_msg, std::string_view a_refusal = "malformed")
 		{
 			if (err_.empty()) {
 				err_ = "line " + std::to_string(line_) + ", col " + std::to_string(col_) + ": " + std::string(a_msg);
+				refusal_ = std::string(a_refusal);
 			}
 		}
 
@@ -118,7 +295,7 @@ namespace json_min
 			return c;
 		}
 
-		void SkipWS() noexcept
+		bool SkipWS()
 		{
 			while (pos_ < src_.size()) {
 				const char c = src_[pos_];
@@ -138,18 +315,26 @@ namespace json_min
 					if (src_[pos_ + 1] == '*') {
 						Get();
 						Get();
-						while (pos_ + 1 < src_.size() && !(src_[pos_] == '*' && src_[pos_ + 1] == '/')) {
+						bool closed = false;
+						while (pos_ + 1 < src_.size()) {
+							if (src_[pos_] == '*' && src_[pos_ + 1] == '/') {
+								Get();
+								Get();
+								closed = true;
+								break;
+							}
 							Get();
 						}
-						if (pos_ + 1 < src_.size()) {
-							Get();
-							Get();
+						if (!closed) {
+							SetErr("unterminated /* block comment");
+							return false;
 						}
 						continue;
 					}
 				}
 				break;
 			}
+			return true;
 		}
 
 		bool ParseValue(Value& a_out, int a_depth)
@@ -158,7 +343,9 @@ namespace json_min
 				SetErr("JSON nesting depth exceeded");
 				return false;
 			}
-			SkipWS();
+			if (!SkipWS()) {
+				return false;
+			}
 			if (pos_ >= src_.size()) {
 				SetErr("unexpected end of input");
 				return false;
@@ -212,14 +399,18 @@ namespace json_min
 		{
 			Get();  // '{'
 			Value::Object obj;
-			SkipWS();
+			if (!SkipWS()) {
+				return false;
+			}
 			if (Peek() == '}') {
 				Get();
 				a_out.data = std::move(obj);
 				return true;
 			}
 			while (true) {
-				SkipWS();
+				if (!SkipWS()) {
+					return false;
+				}
 				if (Peek() != '"') {
 					SetErr("expected string key in object");
 					return false;
@@ -228,7 +419,9 @@ namespace json_min
 				if (!ParseString(key)) {
 					return false;
 				}
-				SkipWS();
+				if (!SkipWS()) {
+					return false;
+				}
 				if (Peek() != ':') {
 					SetErr("expected ':' after object key");
 					return false;
@@ -238,11 +431,27 @@ namespace json_min
 				if (!ParseValue(val, a_depth)) {
 					return false;
 				}
-				obj.insert_or_assign(std::move(key), std::move(val));
-				SkipWS();
+				// .recx rule 7: duplicate keys (ASCII case-free) -> first wins, warn duplicate
+				if (obj.FindCI(key) != nullptr) {
+					obj.dupKeys.push_back(std::move(key));
+				} else {
+					obj.members.emplace_back(std::move(key), std::move(val));
+				}
+				if (!SkipWS()) {
+					return false;
+				}
 				const char sep = Peek();
 				if (sep == ',') {
 					Get();
+					if (!SkipWS()) {
+						return false;
+					}
+					// .recx rule 4: allow one trailing comma before '}'
+					if (Peek() == '}') {
+						Get();
+						a_out.data = std::move(obj);
+						return true;
+					}
 					continue;
 				}
 				if (sep == '}') {
@@ -259,7 +468,9 @@ namespace json_min
 		{
 			Get();  // '['
 			Value::Array arr;
-			SkipWS();
+			if (!SkipWS()) {
+				return false;
+			}
 			if (Peek() == ']') {
 				Get();
 				a_out.data = std::move(arr);
@@ -271,10 +482,21 @@ namespace json_min
 					return false;
 				}
 				arr.push_back(std::move(val));
-				SkipWS();
+				if (!SkipWS()) {
+					return false;
+				}
 				const char sep = Peek();
 				if (sep == ',') {
 					Get();
+					if (!SkipWS()) {
+						return false;
+					}
+					// .recx rule 4: allow one trailing comma before ']'
+					if (Peek() == ']') {
+						Get();
+						a_out.data = std::move(arr);
+						return true;
+					}
 					continue;
 				}
 				if (sep == ']') {
@@ -372,15 +594,25 @@ namespace json_min
 					for (int i = 0; i < 4; ++i) {
 						Get();
 					}
-					if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= src_.size() &&
-						src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
-						std::uint32_t low = 0;
-						if (ParseHex4(src_.substr(pos_ + 2, 4), low) && low >= 0xDC00 && low <= 0xDFFF) {
-							for (int i = 0; i < 6; ++i) {
-								Get();
+					if (cp >= 0xD800 && cp <= 0xDBFF) {
+						if (pos_ + 6 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+							std::uint32_t low = 0;
+							if (ParseHex4(src_.substr(pos_ + 2, 4), low) && low >= 0xDC00 && low <= 0xDFFF) {
+								for (int i = 0; i < 6; ++i) {
+									Get();
+								}
+								cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+							} else {
+								SetErr("lone high UTF-16 surrogate escape", "bad-escape");
+								return false;
 							}
-							cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+						} else {
+							SetErr("lone high UTF-16 surrogate escape", "bad-escape");
+							return false;
 						}
+					} else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+						SetErr("lone low UTF-16 surrogate escape", "bad-escape");
+						return false;
 					}
 					AppendUTF8(a_out, cp);
 					break;
@@ -403,6 +635,10 @@ namespace json_min
 			}
 			if (Peek() == '0') {
 				Get();
+				if (Peek() >= '0' && Peek() <= '9') {
+					SetErr("leading zero in number");
+					return false;
+				}
 			} else if (Peek() >= '1' && Peek() <= '9') {
 				while (Peek() >= '0' && Peek() <= '9') {
 					Get();
@@ -460,5 +696,38 @@ namespace json_min
 		std::size_t      line_{ 1 };
 		std::size_t      col_{ 1 };
 		std::string      err_;
+		std::string      refusal_;
 	};
+
+	inline bool ReadRecxFile(
+		const std::filesystem::path& a_path,
+		Value&                       a_out,
+		std::string&                 a_refusalWord,
+		std::string&                 a_err)
+	{
+		constexpr std::uintmax_t kMaxBytes = 1048576;  // .recx rule 1: 1 MiB cap
+		std::error_code          ec;
+		const auto               sz = std::filesystem::file_size(a_path, ec);
+		if (!ec && sz > kMaxBytes) {
+			a_refusalWord = "too-large";
+			a_err = "file exceeds 1 MiB limit";
+			return false;
+		}
+		std::ifstream ifs(a_path, std::ios::binary);
+		if (!ifs) {
+			a_refusalWord = "io-error";
+			a_err = "failed to open file";
+			return false;
+		}
+		std::ostringstream ss;
+		ss << ifs.rdbuf();
+		const std::string content = ss.str();
+		if (content.size() > kMaxBytes) {
+			a_refusalWord = "too-large";
+			a_err = "file exceeds 1 MiB limit";
+			return false;
+		}
+		Parser parser(content);
+		return parser.Parse(a_out, a_refusalWord, a_err);
+	}
 }

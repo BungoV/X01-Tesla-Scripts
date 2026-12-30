@@ -30,7 +30,7 @@ end)
 
 target("ModelSwap", function()
     set_kind("shared")
-    set_version("1.0.0")
+    set_version("1.1.0")
     add_deps("commonlibf4")
     add_includedirs("ModelSwap")
     add_headerfiles("ModelSwap/json_min.h")
